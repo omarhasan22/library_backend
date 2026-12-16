@@ -17,7 +17,7 @@ class BorrowController {
       const borrow = await BorrowService.borrowBook(borrowData);
       res.status(201).json(borrow);
     } catch (err) {
-      res.status(400).json({ error: err.message });
+      res.status(err.status === 404 ? 404 : 400).json({ error: err.message });
     }
   }
 

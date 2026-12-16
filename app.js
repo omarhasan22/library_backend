@@ -13,11 +13,15 @@ const SchedulerService = require('./services/scheduler.service');
 const port = process.env.PORT || 8000;
 const isProduction = process.env.NODE_ENV === 'production';
 
+// `node app.js` starts the server. When the app is require()d (tests), it neither connects to the
+// database nor listens: the caller does that.
+const isMain = require.main === module;
+
 const mongoURI = isProduction
 	? process.env.MONGO_URI_PROD
 	: process.env.MONGO_URI_LOCAL;
 
-if (!mongoURI) {
+if (isMain && !mongoURI) {
 	console.error('❌ Database URI is missing!');
 	process.exit(1); // Stop the server if no URI is provided
 }
@@ -65,23 +69,33 @@ app.use('/assets', express.static(path.join(__dirname, 'assets'), { maxAge: '7d'
 app.use(express.urlencoded({ extended: false }));
 app.use(express.json());
 
-mongoose
-	.connect(mongoURI)
-	.then(async () => {
-		console.log(
-			`✅ MongoDB connected (${isProduction ? 'production' : 'development'})`
-		);
-		try {
+if (isMain) {
+	mongoose
+		.connect(mongoURI)
+		.then(async () => {
+			console.log(
+				`✅ MongoDB connected (${isProduction ? 'production' : 'development'})`
+			);
 			const Book = require('./models/book.model');
-			const backfilled = await Book.backfillSortKeys();
-			if (backfilled) {
-				console.log(`✅ Backfilled address sort keys on ${backfilled} books`);
+			try {
+				const backfilled = await Book.backfillSortKeys();
+				if (backfilled) {
+					console.log(`✅ Backfilled address sort keys on ${backfilled} books`);
+				}
+			} catch (err) {
+				console.error('❌ Address sort key backfill failed:', err);
 			}
-		} catch (err) {
-			console.error('❌ Address sort key backfill failed:', err);
-		}
-	})
-	.catch((err) => console.error('❌ MongoDB connection error:', err));
+			try {
+				const backfilled = await Book.backfillVisibility();
+				if (backfilled) {
+					console.log(`✅ Marked ${backfilled} existing books as public`);
+				}
+			} catch (err) {
+				console.error('❌ Visibility backfill failed:', err);
+			}
+		})
+		.catch((err) => console.error('❌ MongoDB connection error:', err));
+}
 
 app.use('/', usersRoute);
 
@@ -98,13 +112,15 @@ app.use((err, req, res, next) => {
 	res.status(status).json({ error: status >= 500 ? 'Internal server error' : err.message });
 });
 
-app.listen(port, () => {
-	console.log(`🚀 Server listening on http://localhost:${port}`);
+if (isMain) {
+	app.listen(port, () => {
+		console.log(`🚀 Server listening on http://localhost:${port}`);
 
-	// Start scheduled jobs for email notifications
-	if (process.env.ENABLE_EMAIL_SCHEDULER !== 'false') {
-		SchedulerService.startAllJobs();
-	}
-});
+		// Start scheduled jobs for email notifications
+		if (process.env.ENABLE_EMAIL_SCHEDULER !== 'false') {
+			SchedulerService.startAllJobs();
+		}
+	});
+}
 
 module.exports = app;

@@ -1,15 +1,20 @@
+const mongoose = require('mongoose');
 const Borrow = require('../models/borrow.model');
 const Book = require('../models/book.model');
 const EmailService = require('./email.service');
 
 class BorrowService {
   async borrowBook(data) {
-    const [bookExists, existingBorrow] = await Promise.all([
-      Book.exists({ _id: data.book }),
-      Borrow.exists({ book: data.book, returned: false })
-    ]);
+    // Only books of the physical (public) catalogue can be borrowed; online_only books look missing.
+    const bookExists = mongoose.Types.ObjectId.isValid(String(data.book))
+      && await Book.exists({ _id: data.book, visibility: { $ne: 'online_only' } });
+    if (!bookExists) {
+      const err = new Error('Book not found');
+      err.status = 404;
+      throw err;
+    }
+    const existingBorrow = await Borrow.exists({ book: data.book, returned: false });
 
-    if (!bookExists) throw new Error('Book not found');
     if (existingBorrow) throw new Error('Book is already borrowed');
 
     const borrow = new Borrow(data);

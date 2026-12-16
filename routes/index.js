@@ -6,7 +6,7 @@ const User = require('../models/users.model');
 const registrationCtrl = require('../controllers/registration.controller');
 const loginCtrl = require('../controllers/login.controller');
 const refreshCtrl = require('../controllers/refresh.controller');
-const { isAuthenticate, requireAdmin } = require('../middlewares/authenticate');
+const { isAuthenticate, optionalAuthenticate, requireAdmin, requirePermission } = require('../middlewares/authenticate');
 
 const bookController = require('../controllers/book.controller');
 const BorrowController = require('../controllers/borrow.controller');
@@ -16,9 +16,14 @@ const CategoryController = require('../controllers/category.controller');
 const SubjectController = require('../controllers/subject.controller');
 const DisplayController = require('../controllers/display.controller');
 const displayUpload = require('../middlewares/display-upload');
+const OnlineController = require('../controllers/online.controller');
+const UsersController = require('../controllers/users.controller');
 
 // Shorthand for routes that change data or expose other users' data.
 const admin = [isAuthenticate, requireAdmin];
+// The online library (online_only books): admins and users with the 'online_library' permission.
+// Anyone else gets 404.
+const online = [isAuthenticate, requirePermission('online_library')];
 
 // Slow down password guessing / account spam.
 const authLimiter = rateLimit({
@@ -29,12 +34,25 @@ const authLimiter = rateLimit({
   message: { error: 'Too many attempts, please try again later.' }
 });
 
+// Signed document URLs: enough for real reading, too few to harvest the library.
+const documentLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 60,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  message: { error: 'Too many requests, please try again later.' }
+});
+
 // AUTH ROUTES
 router.post('/auth/register', authLimiter, registrationCtrl.register);
 router.post('/auth/login', authLimiter, loginCtrl.login);
 router.post('/auth/refresh', refreshCtrl.refresh);
 router.get('/auth/profile', isAuthenticate, loginCtrl.getProfile);
 router.put('/auth/profile', isAuthenticate, loginCtrl.updateProfile);
+
+// USERS LIST & PERMISSIONS (admin page /admin/users)
+router.get('/users', admin, UsersController.listUsers);
+router.put('/users/:id/permissions', admin, UsersController.setPermissions);
 
 // USER ADMIN OPERATIONS (not used by the frontend; admin-only)
 router.post('/users/create', admin, async (req, res) => {
@@ -85,8 +103,19 @@ router.post('/books/undo-bulk-update-subjects', admin, bookController.undoBulkUp
 router.get('/books/bulk-update-history', admin, bookController.getBulkUpdateHistory);
 router.get('/books/bulk-update-history/:id', admin, bookController.getHistoryById);
 router.get('/books/:id', bookController.getBookById);
+// A short-lived signed URL for the book's PDF. Public books: anyone; online_only: online library users.
+router.get('/books/:id/document', documentLimiter, optionalAuthenticate, OnlineController.getDocumentUrl);
 router.put('/books/:id', admin, bookController.updateBook);
 router.delete('/books/:id', admin, bookController.deleteBook);
+
+// ONLINE LIBRARY ROUTES (books with a PDF in B2; reading needs the permission, managing needs admin)
+router.get('/online/books', online, OnlineController.listBooks);
+router.get('/online/books/:id', online, OnlineController.getBook);
+router.post('/online/books', admin, OnlineController.createBook);
+router.put('/online/books/:id', admin, OnlineController.updateBook);
+router.delete('/online/books/:id', admin, OnlineController.deleteBook);
+router.post('/online/books/:id/document/upload-url', admin, OnlineController.createUploadUrl);
+router.post('/online/books/:id/document/complete', admin, OnlineController.completeUpload);
 
 // CATEGORY ROUTES
 // GET/POST /categories use the book controller (array response + Arabic-normalized de-duplication),

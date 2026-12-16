@@ -7,6 +7,7 @@ const Subject = require('../models/subject.model');
 const Author = require('../models/author.model'); // Every person type: authors, commentators, editors, ...
 const Publisher = require('../models/publisher.model');
 const BulkUpdateHistory = require('../models/bulk-update-history.model');
+const storage = require('./storage.service');
 
 const { normalizeArabicText, escapeRegex, digitVariants, toLatinDigits } = require('../utils/text');
 
@@ -20,8 +21,40 @@ function parsePageCount(value) {
   return Number.isNaN(n) || n < 1 ? null : n;
 }
 
-// Fields the client may never set directly on a book.
-const PROTECTED_BOOK_FIELDS = new Set(['_id', '__v', 'createdAt', 'updatedAt', 'sortKeys', 'normalizedTitle']);
+// Fields the client may never set directly on a book. `document` is only set by the upload-complete
+// endpoint after the file has been checked in B2 (the forms receive it without its key, so sending it
+// back would otherwise wipe the key).
+const PROTECTED_BOOK_FIELDS = new Set([
+  '_id', '__v', 'createdAt', 'updatedAt', 'sortKeys', 'normalizedTitle', 'document', 'hasDocument'
+]);
+
+const VISIBILITIES = ['public', 'online_only'];
+
+// Books the public API may return. `$ne` (not `visibility: 'public'`) so books saved before the field
+// existed count as public even before the startup backfill has run.
+const PUBLIC_FILTER = Object.freeze({ visibility: { $ne: 'online_only' } });
+// Books in the online library: every book that has a document, public or online_only.
+const ONLINE_FILTER = Object.freeze({ 'document.key': { $exists: true } });
+
+function withBase(base, filter) {
+  return filter ? { $and: [base, filter] } : { ...base };
+}
+
+// A book as the API returns it: never the B2 object key, plus a hasDocument flag.
+function toPublicBook(book) {
+  if (!book) return book;
+  const { document, ...rest } = book;
+  const out = { ...rest, visibility: rest.visibility || 'public', hasDocument: !!(document && document.key) };
+  if (document && document.key) {
+    out.document = {
+      fileName: document.fileName,
+      sizeBytes: document.sizeBytes,
+      pageCount: document.pageCount,
+      uploadedAt: document.uploadedAt
+    };
+  }
+  return out;
+}
 
 // Reference fields on a book: [Model, name field, extra filter used when finding/creating the entity].
 const REFERENCE_FIELDS = {
@@ -60,6 +93,7 @@ const SEARCH_FIELDS = {
   notes: { type: 'text', path: 'notes' },
   categoryId: { type: 'id', path: 'category', anyField: false },
   subjectId: { type: 'id', path: 'subject', anyField: false },
+  authorId: { type: 'id', path: 'authors', anyField: false },
   roomExact: { type: 'exact', path: 'address.roomNumber', anyField: false },
   wallExact: { type: 'exact', path: 'address.wallNumber', anyField: false },
   shelfExact: { type: 'exact', path: 'address.shelfNumber', anyField: false }
@@ -105,6 +139,8 @@ function bulkCriteriaQuery(criteria) {
     bookNumberStrings.push(String(i));
   }
   queryConditions.push({ 'address.bookNumber': { $in: bookNumberStrings } });
+  // Bulk updates work on the physical catalogue only.
+  queryConditions.push(PUBLIC_FILTER);
   return { $and: queryConditions };
 }
 
@@ -172,6 +208,21 @@ const LIST_PROJECTION = {
     pageCount: 1,
     address: 1,
     imageUrl: 1,
+    visibility: { $ifNull: ['$visibility', 'public'] },
+    hasDocument: { $ne: [{ $ifNull: ['$document.key', null] }, null] },
+    // Document metadata without the B2 key.
+    document: {
+      $cond: [
+        { $ne: [{ $ifNull: ['$document.key', null] }, null] },
+        {
+          fileName: '$document.fileName',
+          sizeBytes: '$document.sizeBytes',
+          pageCount: '$document.pageCount',
+          uploadedAt: '$document.uploadedAt'
+        },
+        '$$REMOVE'
+      ]
+    },
     authors: inStoredOrder('authors', 'authorData'),
     commentators: inStoredOrder('commentators', 'commentatorData'),
     editors: inStoredOrder('editors', 'editorData'),
@@ -330,15 +381,17 @@ class BookService {
         bookNumber: bookData.address?.bookNumber
       },
       imageUrl: bookData.imagePath || '',
-      notes: bookData.notes || ''
+      notes: bookData.notes || '',
+      visibility: VISIBILITIES.includes(bookData.visibility) ? bookData.visibility : 'public'
     };
 
     const book = new BookModel(bookObj);
     await book.save();
-    return this.getBookById(book._id);
+    return this.getBookById(book._id, { includeOnlineOnly: true });
   }
 
   async updateBook(id, bookData) {
+    if (!mongoose.Types.ObjectId.isValid(String(id))) return null;
     const updatePayload = { ...bookData };
 
     // Never let the client overwrite system-managed fields or inject update operators.
@@ -359,11 +412,15 @@ class BookService {
       updatePayload.pageCount = parsePageCount(updatePayload.pageCount); // null clears it
     }
 
+    if (updatePayload.visibility !== undefined && !VISIBILITIES.includes(updatePayload.visibility)) {
+      throw new Error(`Invalid visibility. Allowed values: ${VISIBILITIES.join(', ')}`);
+    }
+
     Object.assign(updatePayload, await this.resolveReferences(bookData));
 
     const updatedBook = await BookModel.findByIdAndUpdate(id, updatePayload, { new: true });
     if (!updatedBook) return null;
-    return this.getBookById(updatedBook._id);
+    return this.getBookById(updatedBook._id, { includeOnlineOnly: true });
   }
 
   // Builds a MongoDB filter that only touches fields stored on the book itself, so it can run
@@ -423,7 +480,8 @@ class BookService {
         const cfg = searchFieldConfig(field);
         if (cfg) return fieldCondition(cfg, raw, normalizeArabicText(raw));
         // Unknown field: match it literally if it's a plain field name, otherwise match nothing.
-        if (typeof field === 'string' && /^[A-Za-z_][\w.]*$/.test(field)) {
+        // Never on visibility/document: those must not be probed through search.
+        if (typeof field === 'string' && /^[A-Za-z_][\w.]*$/.test(field) && !/^(visibility|document)\b/.test(field)) {
           return { [field]: { $regex: escapeRegex(raw), $options: 'i' } };
         }
         return { _id: null };
@@ -446,14 +504,21 @@ class BookService {
     page = 1,
     limit = 30,
     sortDirection = 'asc',
-    sort = ''
+    sort = '',
+    { scope = 'public', visibility = '' } = {}
   ) {
     page = Math.max(1, Number(page) || 1);
     limit = Math.min(MAX_PAGE_SIZE, Math.max(1, Number(limit) || 30));
     const sortDir = sortDirection === 'desc' ? -1 : 1;
 
+    // scope 'public': the physical catalogue (never online_only books).
+    // scope 'online': the online library (books with a document), optionally one visibility only.
+    let base = scope === 'online' ? { ...ONLINE_FILTER } : { ...PUBLIC_FILTER };
+    if (scope === 'online' && visibility === 'online_only') base = { ...ONLINE_FILTER, visibility: 'online_only' };
+    if (scope === 'online' && visibility === 'public') base = { $and: [ONLINE_FILTER, PUBLIC_FILTER] };
+
     const filter = await this.buildSearchFilter(query, searchTerm);
-    const match = filter ? [{ $match: filter }] : [];
+    const match = [{ $match: withBase(base, filter) }];
 
     // Three independent queries in parallel:
     //  1. the page itself: filter -> sort (sortKeys index) -> skip/limit -> join only this page
@@ -481,7 +546,7 @@ class BookService {
           }
         }
       ]).allowDiskUse(true),
-      BookModel.estimatedDocumentCount()
+      scope === 'online' ? BookModel.countDocuments(base) : this.countPublicBooks()
     ]);
 
     const stats = statsResult[0] || {};
@@ -501,7 +566,7 @@ class BookService {
   // for a full export). Joined arrays keep the stored order, like the book list.
   async findBooksForExport(filter, sortDir) {
     const books = await BookModel.aggregate([
-      ...(filter ? [{ $match: filter }] : []),
+      { $match: withBase(PUBLIC_FILTER, filter) },
       addressSortStage(sortDir),
       { $project: EXPORT_BOOK_FIELDS }
     ]).allowDiskUse(true);
@@ -670,7 +735,7 @@ class BookService {
     // Same filter as the book list (search text, category, subject, people, advanced rows), applied
     // within the chosen room. Every condition is on fields stored on the book, so it runs before the lookup.
     const filter = await this.buildSearchFilter(query, searchTerm);
-    const roomMatch = { 'address.roomNumber': String(roomNumber) };
+    const roomMatch = { 'address.roomNumber': String(roomNumber), ...PUBLIC_FILTER };
     const matchStage = { $match: filter ? { $and: [roomMatch, filter] } : roomMatch };
 
     // Projection stage
@@ -814,7 +879,7 @@ class BookService {
   // Get unique room numbers for dropdown selector
   async getUniqueRoomNumbers() {
     try {
-      const rooms = await BookModel.distinct('address.roomNumber');
+      const rooms = await BookModel.distinct('address.roomNumber', PUBLIC_FILTER);
       // Filter out null/empty values and sort
       const filteredRooms = rooms.filter(r => r != null && r !== '').map(r => String(r));
       // Sort: numeric values first (as numbers), then string values
@@ -839,7 +904,8 @@ class BookService {
         return [];
       }
       const walls = await BookModel.distinct('address.wallNumber', {
-        'address.roomNumber': roomNumber
+        'address.roomNumber': roomNumber,
+        ...PUBLIC_FILTER
       });
       // Filter out null/empty values and sort
       const filteredWalls = walls.filter(w => w != null && w !== '').map(w => String(w));
@@ -1302,10 +1368,20 @@ class BookService {
     }
   }
 
+  // Public books: the (metadata-based, instant) collection size minus the online_only books, which
+  // the { visibility: 1 } index counts quickly. Avoids scanning every book for a $ne count.
+  async countPublicBooks() {
+    const [all, onlineOnly] = await Promise.all([
+      BookModel.estimatedDocumentCount(),
+      BookModel.countDocuments({ visibility: 'online_only' })
+    ]);
+    return Math.max(0, (all || 0) - onlineOnly);
+  }
+
   // Fast & light (approximate)
   async getStatistics() {
     const [totalBooks, totalAuthors] = await Promise.all([
-      BookModel.estimatedDocumentCount(),
+      this.countPublicBooks(),
       Author.estimatedDocumentCount()
     ]);
 
@@ -1316,8 +1392,12 @@ class BookService {
   }
 
 
-  async getBookById(id) {
-    return await BookModel.findById(id).populate([
+  // A book with its references. By default only public books (the public API); the online library and
+  // the admin write paths pass includeOnlineOnly. Unknown or malformed ids give null (404).
+  async getBookById(id, { includeOnlineOnly = false } = {}) {
+    if (!mongoose.Types.ObjectId.isValid(String(id))) return null;
+    const query = includeOnlineOnly ? { _id: id } : { _id: id, ...PUBLIC_FILTER };
+    const book = await BookModel.findOne(query).populate([
       { path: 'category', select: 'title' },
       { path: 'subject', select: 'title' },
       { path: 'authors', select: 'name type' },
@@ -1326,11 +1406,26 @@ class BookService {
       { path: 'commentators', select: 'name type' },
       { path: 'muhashis', select: 'name type' },
       { path: 'publishers', select: 'title' },
-    ]);
+    ]).lean();
+    return toPublicBook(book);
+  }
+
+  // The raw book (with the document key), for the document endpoints. Any visibility.
+  async getBookDocumentInfo(id) {
+    if (!mongoose.Types.ObjectId.isValid(String(id))) return null;
+    return BookModel.findById(id).select('visibility document title').lean();
   }
 
   async deleteBook(id) {
+    if (!mongoose.Types.ObjectId.isValid(String(id))) return null;
     const deleted = await BookModel.findByIdAndDelete(id);
+
+    // Remove the book's PDF from B2. Best effort: the book is already gone, so a failure is logged
+    // with the key (for manual cleanup) instead of failing the request.
+    if (deleted && deleted.document && deleted.document.key && storage.isConfigured()) {
+      storage.remove(deleted.document.key).catch(err =>
+        console.error(`Failed to delete B2 object ${deleted.document.key}:`, err));
+    }
 
     // Remove the cover image, but only if it really is a file inside assets/books.
     // imageUrl comes from the client, so never unlink a path that resolves anywhere else.
@@ -1360,8 +1455,9 @@ class BookService {
           }
         }
       ]),
-      // Covered by the { category: 1, subject: 1 } index.
+      // Public books only.
       BookModel.aggregate([
+        { $match: PUBLIC_FILTER },
         { $group: { _id: { c: '$category', s: '$subject' }, n: { $sum: 1 } } }
       ])
     ]);
@@ -1385,6 +1481,7 @@ class BookService {
   // Arabic-Indic digits ("١١") are merged with their Latin spelling ("11"), matching roomExact.
   async getLocationSummary() {
     const groups = await BookModel.aggregate([
+      { $match: PUBLIC_FILTER },
       { $group: { _id: { room: '$address.roomNumber', wall: '$address.wallNumber' }, n: { $sum: 1 } } }
     ]);
     const rooms = new Map();

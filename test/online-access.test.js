@@ -1,0 +1,374 @@
+// Access rules of the online library. Runs against an in-memory MongoDB, with B2 replaced by a stub
+// (no network): `npm test`.
+const { test, before, after, describe } = require('node:test');
+const assert = require('node:assert/strict');
+
+process.env.ACCESS_TOKEN_SECRET = 'test-access-secret';
+process.env.REFRESH_TOKEN_SECRET = 'test-refresh-secret';
+process.env.ENABLE_EMAIL_SCHEDULER = 'false';
+process.env.PDF_MAX_MB = '10';
+
+const mongoose = require('mongoose');
+const request = require('supertest');
+const { MongoMemoryServer } = require('mongodb-memory-server');
+const ExcelJS = require('exceljs');
+
+const storage = require('../services/storage.service');
+const app = require('../app');
+const User = require('../models/users.model');
+const Book = require('../models/book.model');
+const Category = require('../models/category.model');
+const tokenService = require('../services/token.service');
+
+// ---- B2 stub: objects live in a Map, signed URLs are fake ----
+const objects = new Map(); // key -> Buffer
+const removed = [];
+Object.assign(storage, {
+  isConfigured: () => true,
+  presignDownload: async (key) => ({ url: `https://b2.test/download/${key}?sig=x`, expiresAt: new Date(Date.now() + 600e3).toISOString() }),
+  presignUpload: async (key) => ({ url: `https://b2.test/upload/${key}?sig=x`, headers: { 'Content-Type': 'application/pdf' }, expiresIn: 900 }),
+  head: async (key) => (objects.has(key) ? { size: objects.get(key).length, contentType: 'application/pdf' } : null),
+  readPrefix: async (key, n) => objects.get(key).subarray(0, n),
+  remove: async (key) => { removed.push(key); objects.delete(key); }
+});
+
+let mongod;
+const tokens = {};
+const ids = {};
+const RANDOM_ID = new mongoose.Types.ObjectId().toString();
+const SECRET_TITLE = 'مخطوط سري للمكتبة الإلكترونية';
+
+const auth = (who) => (who === 'anon' ? {} : { Authorization: `Bearer ${tokens[who]}` });
+const get = (path, who = 'anon') => request(app).get(path).set(auth(who));
+const send = (method, path, who, body) => request(app)[method](path).set(auth(who)).send(body);
+
+before(async () => {
+  mongod = await MongoMemoryServer.create();
+  await mongoose.connect(mongod.getUri());
+  await Book.syncIndexes();
+
+  const users = {
+    admin: await User.create({ email: 'admin@test.local', username: 'admin', password: 'pw-admin-1', role: 'admin' }),
+    user: await User.create({ email: 'user@test.local', username: 'plain', password: 'pw-user-1' }),
+    reader: await User.create({ email: 'reader@test.local', username: 'reader', password: 'pw-reader-1', permissions: ['online_library'] })
+  };
+  for (const [who, u] of Object.entries(users)) {
+    tokens[who] = tokenService.generateAccessToken(u);
+    ids[who] = u._id.toString();
+  }
+
+  const category = await Category.create({ title: 'الفقه', normalizedTitle: 'الفقه' });
+  ids.category = category._id.toString();
+
+  const publicDoc = await Book.create({
+    title: 'كتاب عام مع ملف', category, visibility: 'public',
+    address: { roomNumber: '1', wallNumber: 'أ', shelfNumber: '1', bookNumber: '1' },
+    document: { key: 'books/public/a.pdf', fileName: 'عام.pdf', sizeBytes: 100 }
+  });
+  const publicNoDoc = await Book.create({
+    title: 'كتاب عام بلا ملف', category,
+    address: { roomNumber: '1', wallNumber: 'أ', shelfNumber: '1', bookNumber: '2' }
+  });
+  const onlineOnly = await Book.create({
+    title: SECRET_TITLE, category, visibility: 'online_only',
+    // An address on an online_only book must still never surface in the location views.
+    address: { roomNumber: '99', wallNumber: 'ز', shelfNumber: '1', bookNumber: '1' },
+    document: { key: 'books/secret/b.pdf', fileName: 'سري.pdf', sizeBytes: 200 }
+  });
+  // A book saved before `visibility` existed counts as public.
+  await Book.collection.insertOne({ title: 'كتاب قديم', category: category._id });
+
+  ids.publicDoc = publicDoc._id.toString();
+  ids.publicNoDoc = publicNoDoc._id.toString();
+  ids.onlineOnly = onlineOnly._id.toString();
+});
+
+after(async () => {
+  await mongoose.disconnect();
+  if (mongod) await mongod.stop();
+});
+
+const titles = (res) => res.body.books.map(b => b.title);
+const noKeyLeak = (res) => assert.ok(!JSON.stringify(res.body).includes('books/secret'), 'response leaks a B2 key');
+
+// The same checks for an anonymous visitor and for a logged-in user without the permission.
+for (const who of ['anon', 'user']) {
+  describe(`${who}: online_only books are invisible`, () => {
+    test('GET /books never lists them (plain, searched, or probed through advanced fields)', async () => {
+      let res = await get('/books?limit=100', who);
+      assert.equal(res.status, 200);
+      assert.ok(!titles(res).includes(SECRET_TITLE));
+      assert.ok(titles(res).includes('كتاب قديم'), 'legacy book without visibility must stay public');
+      assert.equal(res.body.totalBooks, 3);
+      noKeyLeak(res);
+
+      res = await get(`/books?query=title&searchTerm=${encodeURIComponent('سري')}`, who);
+      assert.equal(res.body.filteredCount, 0);
+
+      for (const field of ['visibility', 'document.key', 'roomExact']) {
+        const value = field === 'roomExact' ? '99' : field === 'visibility' ? 'online' : 'secret';
+        const searchTerm = encodeURIComponent(JSON.stringify([{ field, value }]));
+        res = await get(`/books?query=advanced&searchTerm=${searchTerm}`, who);
+        assert.equal(res.status, 200);
+        assert.equal(res.body.filteredCount, 0, `advanced search on ${field} found something`);
+      }
+    });
+
+    test('GET /books/:id is 404 for an online_only id, exactly like a random or malformed id', async () => {
+      for (const id of [ids.onlineOnly, RANDOM_ID, 'not-an-id']) {
+        const res = await get(`/books/${id}`, who);
+        assert.equal(res.status, 404, id);
+        assert.deepEqual(Object.keys(res.body), ['error']);
+      }
+      const ok = await get(`/books/${ids.publicDoc}`, who);
+      assert.equal(ok.status, 200);
+      assert.equal(ok.body.hasDocument, true);
+      assert.equal(ok.body.document.key, undefined);
+    });
+
+    test('statistics, category counts, locations and rooms leave them out', async () => {
+      const stats = await get('/books/statistics', who);
+      assert.equal(stats.body.totalBooks, 3);
+
+      const cats = await get('/categories', who);
+      assert.equal(cats.body.find(c => c._id === ids.category).booksCount, 3);
+
+      const loc = await get('/books/locations', who);
+      assert.ok(!loc.body.rooms.some(r => r.room === '99'));
+      const rooms = await get('/books/rooms', who);
+      assert.ok(!rooms.body.includes('99'));
+      const walls = await get('/books/walls?roomNumber=99', who);
+      assert.deepEqual(walls.body, []);
+    });
+
+    test('the public PDF opens; the online_only PDF is 404 like a random id', async () => {
+      const ok = await get(`/books/${ids.publicDoc}/document`, who);
+      assert.equal(ok.status, 200);
+      assert.match(ok.body.url, /^https:\/\/b2\.test\/download\/books\/public\/a\.pdf/);
+      assert.ok(ok.body.expiresAt);
+
+      for (const id of [ids.onlineOnly, RANDOM_ID, ids.publicNoDoc, 'garbage']) {
+        const res = await get(`/books/${id}/document`, who);
+        assert.equal(res.status, 404, id);
+        noKeyLeak(res);
+      }
+    });
+
+    test('the online library API is closed', async () => {
+      const expected = who === 'anon' ? 401 : 404;
+      for (const path of ['/online/books', `/online/books/${ids.onlineOnly}`, `/online/books/${RANDOM_ID}`]) {
+        const res = await get(path, who);
+        assert.equal(res.status, expected, path);
+        noKeyLeak(res);
+      }
+    });
+
+    test('managing online books is refused', async () => {
+      const expected = who === 'anon' ? 401 : 403;
+      assert.equal((await send('post', '/online/books', who, { title: 'x' })).status, expected);
+      assert.equal((await send('put', `/online/books/${ids.onlineOnly}`, who, { visibility: 'public' })).status, expected);
+      assert.equal((await send('delete', `/online/books/${ids.onlineOnly}`, who)).status, expected);
+      assert.equal((await send('post', `/online/books/${ids.onlineOnly}/document/upload-url`, who,
+        { fileName: 'a.pdf', contentType: 'application/pdf', sizeBytes: 10 })).status, expected);
+      assert.equal((await send('post', `/online/books/${ids.onlineOnly}/document/complete`, who, { key: 'x' })).status, expected);
+    });
+  });
+}
+
+test('user: an online_only book cannot be borrowed (404)', async () => {
+  const res = await send('post', '/borrows/borrow', 'user', { book: ids.onlineOnly });
+  assert.equal(res.status, 404);
+});
+
+test('an invalid token on the document endpoint is 401 (the client refreshes), not anonymous', async () => {
+  const res = await request(app).get(`/books/${ids.publicDoc}/document`).set('Authorization', 'Bearer nope');
+  assert.equal(res.status, 401);
+});
+
+for (const who of ['reader', 'admin']) {
+  describe(`${who}: full online library access`, () => {
+    test('GET /online/books lists every book with a document, with badges', async () => {
+      const res = await get('/online/books?limit=50', who);
+      assert.equal(res.status, 200);
+      assert.deepEqual(titles(res).sort(), ['كتاب عام مع ملف', SECRET_TITLE].sort());
+      const secret = res.body.books.find(b => b.title === SECRET_TITLE);
+      assert.equal(secret.visibility, 'online_only');
+      assert.equal(secret.hasDocument, true);
+      noKeyLeak(res);
+
+      const onlyOnline = await get('/online/books?visibility=online_only', who);
+      assert.deepEqual(titles(onlyOnline), [SECRET_TITLE]);
+      const onlyPublic = await get('/online/books?visibility=public', who);
+      assert.deepEqual(titles(onlyPublic), ['كتاب عام مع ملف']);
+
+      const byCategory = encodeURIComponent(JSON.stringify([{ field: 'categoryId', value: ids.category }]));
+      assert.equal((await get(`/online/books?query=advanced&searchTerm=${byCategory}`, who)).body.filteredCount, 2);
+    });
+
+    test('GET /online/books/:id and its PDF', async () => {
+      const book = await get(`/online/books/${ids.onlineOnly}`, who);
+      assert.equal(book.status, 200);
+      assert.equal(book.body.visibility, 'online_only');
+      noKeyLeak(book);
+      assert.equal((await get(`/online/books/${RANDOM_ID}`, who)).status, 404);
+
+      const doc = await get(`/books/${ids.onlineOnly}/document`, who);
+      assert.equal(doc.status, 200);
+      assert.match(doc.body.url, /books\/secret\/b\.pdf/);
+    });
+
+    test('the public API still hides online_only books from them too', async () => {
+      assert.equal((await get(`/books/${ids.onlineOnly}`, who)).status, 404);
+    });
+  });
+}
+
+test('reader (not admin) cannot manage online books (403)', async () => {
+  assert.equal((await send('post', '/online/books', 'reader', { title: 'x' })).status, 403);
+  assert.equal((await send('delete', `/online/books/${ids.onlineOnly}`, 'reader')).status, 403);
+});
+
+describe('admin: managing online books', () => {
+  let bookId;
+
+  test('a new online book defaults to online_only and stays out of the public API', async () => {
+    const res = await send('post', '/online/books', 'admin', {
+      title: 'كتاب إلكتروني جديد', category: ids.category, authors: ['مؤلف تجريبي'],
+      address: { roomNumber: '5' }
+    });
+    assert.equal(res.status, 201);
+    assert.equal(res.body.visibility, 'online_only');
+    assert.equal(res.body.hasDocument, false);
+    assert.equal(res.body.address?.roomNumber, undefined, 'online form must not set a shelf address');
+    bookId = res.body._id;
+    assert.equal((await get(`/books/${bookId}`)).status, 404);
+  });
+
+  test('upload-url validates type, name and size', async () => {
+    const url = `/online/books/${bookId}/document/upload-url`;
+    const bad = [
+      { fileName: 'a.docx', contentType: 'application/pdf', sizeBytes: 10 },
+      { fileName: 'a.pdf', contentType: 'application/msword', sizeBytes: 10 },
+      { fileName: 'a.pdf', contentType: 'application/pdf', sizeBytes: 11 * 1024 * 1024 },
+      { fileName: 'a.pdf', contentType: 'application/pdf', sizeBytes: 0 }
+    ];
+    for (const body of bad) assert.equal((await send('post', url, 'admin', body)).status, 400, JSON.stringify(body));
+    assert.equal((await send('post', `/online/books/${RANDOM_ID}/document/upload-url`, 'admin',
+      { fileName: 'a.pdf', contentType: 'application/pdf', sizeBytes: 10 })).status, 404);
+  });
+
+  test('upload: complete checks the key, the size and the PDF signature, and replaces the old file', async () => {
+    const ask = () => send('post', `/online/books/${bookId}/document/upload-url`, 'admin',
+      { fileName: 'كتاب.pdf', contentType: 'application/pdf', sizeBytes: 1000 });
+    const complete = (key) => send('post', `/online/books/${bookId}/document/complete`, 'admin', { key, fileName: 'كتاب.pdf' });
+
+    const first = await ask();
+    assert.equal(first.status, 200);
+    assert.match(first.body.key, new RegExp(`^books/${bookId}/[0-9a-f-]{36}\\.pdf$`));
+    assert.equal(first.body.headers['Content-Type'], 'application/pdf');
+
+    // A key that belongs to another book, or no upload at all
+    assert.equal((await complete(`books/${ids.onlineOnly}/00000000-0000-0000-0000-000000000000.pdf`)).status, 400);
+    assert.equal((await complete('books/secret/b.pdf')).status, 400);
+    assert.equal((await complete(first.body.key)).status, 400, 'nothing uploaded yet');
+
+    // Not a PDF: rejected and deleted from B2
+    objects.set(first.body.key, Buffer.from('PK\u0003\u0004 a zip file'));
+    assert.equal((await complete(first.body.key)).status, 400);
+    assert.ok(removed.includes(first.body.key));
+
+    // A real PDF
+    const second = await ask();
+    objects.set(second.body.key, Buffer.from('%PDF-1.7 ...'));
+    const done = await complete(second.body.key);
+    assert.equal(done.status, 200);
+    assert.equal(done.body.hasDocument, true);
+    assert.equal(done.body.document.fileName, 'كتاب.pdf');
+    assert.equal(done.body.document.key, undefined);
+    assert.equal((await Book.findById(bookId).lean()).document.key, second.body.key);
+
+    // Replacing the PDF deletes the previous file
+    const third = await ask();
+    objects.set(third.body.key, Buffer.from('%PDF-1.4 ...'));
+    assert.equal((await complete(third.body.key)).status, 200);
+    assert.ok(removed.includes(second.body.key));
+  });
+
+  test('the existing edit endpoint cannot overwrite or wipe the document', async () => {
+    const before = (await Book.findById(bookId).lean()).document.key;
+    const res = await send('put', `/books/${bookId}`, 'admin', {
+      title: 'كتاب إلكتروني جديد', document: { fileName: 'x.pdf' }, hasDocument: false
+    });
+    assert.equal(res.status, 200);
+    assert.equal((await Book.findById(bookId).lean()).document.key, before);
+    assert.equal((await send('put', `/books/${bookId}`, 'admin', { visibility: 'secret' })).status, 400);
+  });
+
+  test('switching visibility moves the book between the online library and the public site', async () => {
+    let res = await send('put', `/online/books/${bookId}`, 'admin', { visibility: 'public' });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.visibility, 'public');
+    assert.equal((await get(`/books/${bookId}`)).status, 200);
+    assert.equal((await get(`/books/${bookId}/document`)).status, 200);
+
+    res = await send('put', `/online/books/${bookId}`, 'admin', { visibility: 'online_only' });
+    assert.equal(res.body.visibility, 'online_only');
+    assert.equal((await get(`/books/${bookId}`)).status, 404);
+    assert.equal((await get(`/books/${bookId}/document`)).status, 404);
+  });
+
+  test('exports never include online_only books', async () => {
+    const res = await request(app).post('/books/export').set(auth('admin')).buffer(true)
+      .parse((r, cb) => { const chunks = []; r.on('data', c => chunks.push(c)); r.on('end', () => cb(null, Buffer.concat(chunks))); });
+    assert.equal(res.status, 200);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(res.body);
+    const cells = [];
+    wb.worksheets[0].eachRow(row => cells.push(String(row.getCell(1).value)));
+    assert.ok(cells.includes('كتاب عام مع ملف'));
+    assert.ok(!cells.includes(SECRET_TITLE));
+    assert.ok(!cells.includes('كتاب إلكتروني جديد'));
+
+    const loc = await request(app).post('/books/export-locations').set(auth('admin')).send({ roomNumber: '99' });
+    assert.equal(loc.status, 200);
+  });
+
+  test('deleting a book deletes its file in B2', async () => {
+    const key = (await Book.findById(bookId).lean()).document.key;
+    assert.equal((await send('delete', `/online/books/${bookId}`, 'admin')).status, 200);
+    await new Promise(r => setImmediate(r));
+    assert.ok(removed.includes(key));
+    assert.equal(await Book.exists({ _id: bookId }), null);
+  });
+});
+
+describe('admin: users and permissions', () => {
+  test('only admins list users; passwords are never returned', async () => {
+    assert.equal((await get('/users', 'reader')).status, 403);
+    const res = await get('/users?search=pla', 'admin');
+    assert.equal(res.status, 200);
+    assert.equal(res.body.total, 1);
+    assert.equal(res.body.users[0].password, undefined);
+  });
+
+  test('granting and revoking online_library takes effect immediately', async () => {
+    assert.equal((await send('put', `/users/${ids.user}/permissions`, 'admin', { permissions: ['superuser'] })).status, 400);
+    assert.equal((await send('put', `/users/${ids.user}/permissions`, 'reader', { permissions: ['online_library'] })).status, 403);
+
+    const grant = await send('put', `/users/${ids.user}/permissions`, 'admin', { permissions: ['online_library'] });
+    assert.equal(grant.status, 200);
+    assert.deepEqual(grant.body.permissions, ['online_library']);
+    assert.equal((await get('/online/books', 'user')).status, 200);
+    assert.equal((await get(`/books/${ids.onlineOnly}/document`, 'user')).status, 200);
+
+    await send('put', `/users/${ids.user}/permissions`, 'admin', { permissions: [] });
+    assert.equal((await get('/online/books', 'user')).status, 404);
+    assert.equal((await get(`/books/${ids.onlineOnly}/document`, 'user')).status, 404);
+  });
+
+  test('login returns the permissions', async () => {
+    const res = await request(app).post('/auth/login').send({ email: 'reader@test.local', password: 'pw-reader-1' });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.user.permissions, ['online_library']);
+  });
+});

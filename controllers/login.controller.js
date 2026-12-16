@@ -14,7 +14,7 @@ exports.login = async (req, res) => {
     res.status(200).json({
       accessToken,
       refreshToken,
-      user: { _id: user._id, id: user._id, email: user.email, username: user.username, role: user.role }
+      user: { _id: user._id, id: user._id, email: user.email, username: user.username, role: user.role, permissions: user.permissions || [] }
     });
   } catch (err) {
     res.status(400).json({ error: err.message });

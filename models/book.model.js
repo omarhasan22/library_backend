@@ -110,6 +110,27 @@ const BookSchema = new mongoose.Schema({
     trim: true
   },
 
+  // Who can see the book. 'public' books are the normal catalogue; 'online_only' books exist only in
+  // the online library and are never returned by the public API (lists, details, stats, exports).
+  visibility: {
+    type: String,
+    enum: ['public', 'online_only'],
+    default: 'public'
+  },
+
+  // The book's PDF in Backblaze B2 (private bucket). Only the object key and metadata live here;
+  // the file itself is never stored in MongoDB or on the server's disk.
+  document: {
+    type: new mongoose.Schema({
+      key: { type: String, required: true },
+      fileName: { type: String, trim: true },
+      sizeBytes: { type: Number, min: 0 },
+      pageCount: { type: Number, min: 1 },
+      uploadedAt: { type: Date, default: Date.now }
+    }, { _id: false }),
+    required: false
+  },
+
   // Precomputed sortable keys for the address fields, maintained by the
   // pre-save / pre-findOneAndUpdate hooks below. Numeric values are encoded as
   // '0' + zero-padded digits and non-numeric values as '1' + raw string, so a
@@ -173,7 +194,15 @@ BookSchema.statics.backfillSortKeys = async function () {
   return ops.length;
 };
 
+// One-time, idempotent backfill: books created before visibility existed are public.
+BookSchema.statics.backfillVisibility = async function () {
+  const res = await this.updateMany({ visibility: { $exists: false } }, { $set: { visibility: 'public' } });
+  return res.modifiedCount || 0;
+};
+
 // Single field indexes
+BookSchema.index({ visibility: 1 });
+BookSchema.index({ 'document.key': 1 }, { sparse: true });
 BookSchema.index({ normalizedTitle: 1 });
 BookSchema.index({ category: 1 });
 BookSchema.index({ subject: 1 });
