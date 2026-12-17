@@ -1,5 +1,5 @@
 // وحدة التحكم في الكتاب
-const { BookService } = require('../services/book.service');
+const { BookService, parseScope } = require('../services/book.service');
 const path = require('path');
 const fs = require('fs'); // For deleting original file
 const sharp = require('sharp'); // For image processing
@@ -406,9 +406,10 @@ class BookController {
   }
 
   // Existing getCategories
+  // ?scope=online: the online library's tree (the route already checked access); default: catalogue.
   async getCategories(req, res) {
     try {
-      const categories = await BookService.getCategories();
+      const categories = await BookService.getCategories(parseScope(req.query.scope));
       res.status(200).json(categories);
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -422,7 +423,7 @@ class BookController {
       if (!title) {
         return res.status(400).json({ error: 'Category title is required.' });
       }
-      const newCategory = await BookService.createCategory({ title });
+      const newCategory = await BookService.createCategory({ title, scope: parseScope(req.body.scope) });
       res.status(201).json(newCategory);
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -432,7 +433,7 @@ class BookController {
   // Existing getsubjects
   async getsubjects(req, res) {
     try {
-      const subjects = await BookService.getsubjects();
+      const subjects = await BookService.getsubjects(parseScope(req.query.scope));
       res.status(200).json(subjects);
     } catch (err) {
       res.status(500).json({ error: err.message });
@@ -446,7 +447,7 @@ class BookController {
       if (!title) {
         return res.status(400).json({ error: 'Subject title is required.' });
       }
-      const newSubject = await BookService.createSubject({ title });
+      const newSubject = await BookService.createSubject({ title, scope: parseScope(req.body.scope) });
       res.status(201).json(newSubject);
     } catch (err) {
       res.status(500).json({ error: err.message });

@@ -38,20 +38,41 @@ function cleanFileName(name) {
 const isPdfName = (name) => /\.pdf$/i.test(name);
 const keyPattern = (bookId) => new RegExp(`^books/${bookId}/[0-9a-f-]{36}\\.pdf$`);
 
+// More volumes than any real book has; stops a runaway client from growing a book without bound.
+const MAX_VOLUMES = 1000;
+
+// A volume label as typed ("الجزء الأول", "المقدمة"); empty means the reader shows "الجزء n".
+function cleanLabel(label) {
+  return String(label ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+}
+
+// A 1-based volume number from the client, or null.
+function volumeNumber(value) {
+  const n = Number(value);
+  return Number.isInteger(n) && n >= 1 ? n : null;
+}
+
+const bookDocuments = (id) => Book.findById(id).select('documents').lean();
+
 class OnlineController {
-  // GET /books/:id/document (optional login) -> { url, expiresAt }: a short-lived signed URL.
+  // GET /books/:id/document?v=<n> (optional login) -> { url, expiresAt, volume, volumeCount }: a
+  // short-lived signed URL for volume n (1-based, default 1).
   async getDocumentUrl(req, res) {
     try {
       const book = await BookService.getBookDocumentInfo(req.params.id);
-      if (!book || !book.document || !book.document.key) return res.status(404).json(NOT_FOUND);
+      const docs = ((book && book.documents) || []).filter(d => d && d.key);
+      if (!docs.length) return res.status(404).json(NOT_FOUND);
       if (book.visibility === 'online_only' && !hasOnlineAccess(req.user)) {
         return res.status(404).json(NOT_FOUND);
       }
+      const volume = req.query.v === undefined ? 1 : volumeNumber(req.query.v);
+      if (!volume || volume > docs.length) return res.status(404).json(NOT_FOUND);
       if (!storage.isConfigured()) return res.status(503).json(STORAGE_OFF);
 
-      const signed = await storage.presignDownload(book.document.key, book.document.fileName || `${book.title}.pdf`);
+      const doc = docs[volume - 1];
+      const signed = await storage.presignDownload(doc.key, doc.fileName || `${book.title}.pdf`);
       res.set('Cache-Control', 'no-store');
-      return res.status(200).json(signed);
+      return res.status(200).json({ ...signed, volume, volumeCount: docs.length });
     } catch (err) {
       console.error('getDocumentUrl error:', err);
       return res.status(500).json({ error: 'Failed to open the document' });
@@ -98,7 +119,8 @@ class OnlineController {
       if (!['public', 'online_only'].includes(data.visibility)) {
         return res.status(400).json({ error: 'Invalid visibility' });
       }
-      const book = await BookService.createBook(data);
+      // Its category/subject come from the online library's own tree (D6).
+      const book = await BookService.createBook(data, { taxonomyScope: 'online' });
       return res.status(201).json(book);
     } catch (err) {
       return res.status(400).json({ error: err.message });
@@ -120,7 +142,7 @@ class OnlineController {
     }
   }
 
-  // DELETE /online/books/:id (admin): the book and its file in B2.
+  // DELETE /online/books/:id (admin): the book and its files in B2.
   async deleteBook(req, res) {
     try {
       const book = await BookService.deleteBook(req.params.id);
@@ -166,43 +188,65 @@ class OnlineController {
     }
   }
 
-  // POST /online/books/:id/document/complete (admin) { key, fileName }: checks the uploaded object in B2
-  // (exists, within the size limit, really a PDF), then attaches it to the book. The replaced file is deleted.
+  // POST /online/books/:id/document/complete (admin) { key, fileName, label?, replace? }: checks the
+  // uploaded object in B2 (exists, within the size limit, really a PDF), then attaches it to the book as a
+  // new last volume, or with replace=<n> in place of volume n (whose old file is deleted).
   async completeUpload(req, res) {
     try {
       const { id } = req.params;
       const key = String(req.body?.key || '');
       const fileName = cleanFileName(req.body?.fileName) || 'book.pdf';
+      const label = cleanLabel(req.body?.label);
+      const replace = req.body?.replace === undefined || req.body?.replace === null ? null : volumeNumber(req.body.replace);
 
       if (!mongoose.Types.ObjectId.isValid(id)) return res.status(404).json(NOT_FOUND);
       // Only a key issued for this book: an admin can't attach another book's file (or any other object).
       if (!keyPattern(id).test(key)) return res.status(400).json({ error: 'Invalid upload key' });
-      if (!(await Book.exists({ _id: id }))) return res.status(404).json(NOT_FOUND);
+      if (req.body?.replace !== undefined && req.body?.replace !== null && !replace) {
+        return res.status(400).json({ error: 'Invalid volume number' });
+      }
+      const current = await bookDocuments(id);
+      if (!current) return res.status(404).json(NOT_FOUND);
+      const docs = current.documents || [];
+      // The same completion sent twice (a retried request) attaches the file once.
+      if (docs.some(d => d.key === key)) {
+        return res.status(200).json(await BookService.getBookById(id, { includeOnlineOnly: true }));
+      }
+      if (replace && replace > docs.length) return res.status(400).json({ error: 'Invalid volume number' });
+      if (!replace && docs.length >= MAX_VOLUMES) return res.status(400).json({ error: `Too many volumes (max ${MAX_VOLUMES})` });
       if (!storage.isConfigured()) return res.status(503).json(STORAGE_OFF);
 
       const head = await storage.head(key);
       if (!head) return res.status(400).json({ error: 'The uploaded file was not found in storage' });
 
-      const reject = async (message) => {
+      const reject = async (message, status = 400) => {
         await storage.remove(key).catch(err => console.error(`Failed to delete rejected upload ${key}:`, err));
-        return res.status(400).json({ error: message });
+        return res.status(status).json({ error: message });
       };
       if (head.size > storage.maxPdfBytes()) return reject('File is too large');
       if (head.size < 5) return reject('The file is not a valid PDF');
       const prefix = await storage.readPrefix(key, 5);
       if (prefix.toString('latin1') !== '%PDF-') return reject('The file is not a valid PDF');
 
-      const previous = await Book.findByIdAndUpdate(id, {
-        $set: { document: { key, fileName, sizeBytes: head.size, uploadedAt: new Date() } }
-      }, { new: false }).select('document').lean();
-      if (!previous) {
-        // Book deleted while uploading: don't leave the file behind.
-        await storage.remove(key).catch(() => {});
-        return res.status(404).json(NOT_FOUND);
+      const entry = { key, fileName, sizeBytes: head.size, uploadedAt: new Date() };
+      let result;
+      let oldKey = null;
+      if (replace) {
+        // Swap exactly the file that was volume n when we read it; a concurrent change makes this miss.
+        const old = docs[replace - 1];
+        oldKey = old.key;
+        entry.label = Object.hasOwn(req.body, 'label') ? label : (old.label || '');
+        result = await Book.updateOne({ _id: id, 'documents.key': oldKey }, { $set: { 'documents.$': entry } });
+      } else {
+        entry.label = label;
+        // $push: two uploads finishing together both land, in completion order.
+        result = await Book.updateOne({ _id: id, 'documents.key': { $ne: key } }, { $push: { documents: entry } });
       }
-
-      const oldKey = previous.document && previous.document.key;
-      if (oldKey && oldKey !== key) {
+      if (!result.matchedCount) {
+        if (!(await Book.exists({ _id: id }))) return reject('Not found', 404); // deleted while uploading
+        return reject('The volumes changed while uploading; reload and try again', 409);
+      }
+      if (oldKey) {
         storage.remove(oldKey).catch(err => console.error(`Failed to delete replaced B2 object ${oldKey}:`, err));
       }
 
@@ -211,6 +255,73 @@ class OnlineController {
     } catch (err) {
       console.error('completeUpload error:', err);
       return res.status(500).json({ error: 'Failed to attach the document' });
+    }
+  }
+
+  // DELETE /online/books/:id/documents/:n (admin): removes volume n (1-based) and its file in B2.
+  async removeDocument(req, res) {
+    try {
+      const { id } = req.params;
+      const n = volumeNumber(req.params.n);
+      if (!mongoose.Types.ObjectId.isValid(id)) return res.status(404).json(NOT_FOUND);
+      const current = await bookDocuments(id);
+      const docs = (current && current.documents) || [];
+      if (!current || !n || n > docs.length) return res.status(404).json(NOT_FOUND);
+
+      const { key } = docs[n - 1];
+      const result = await Book.updateOne({ _id: id, 'documents.key': key }, { $pull: { documents: { key } } });
+      if (!result.modifiedCount) return res.status(409).json({ error: 'The volumes changed; reload and try again' });
+      if (storage.isConfigured()) {
+        storage.remove(key).catch(err => console.error(`Failed to delete B2 object ${key}:`, err));
+      }
+      return res.status(200).json(await BookService.getBookById(id, { includeOnlineOnly: true }));
+    } catch (err) {
+      console.error('removeDocument error:', err);
+      return res.status(500).json({ error: 'Failed to remove the volume' });
+    }
+  }
+
+  // PUT /online/books/:id/documents (admin) { volumes: [{ from: n, label? }] }: the new order (and
+  // labels) of the current volumes. Every volume must be listed exactly once; files are never added or
+  // removed here, and keys never come from the client.
+  async reorderDocuments(req, res) {
+    try {
+      const { id } = req.params;
+      if (!mongoose.Types.ObjectId.isValid(id)) return res.status(404).json(NOT_FOUND);
+      const current = await bookDocuments(id);
+      if (!current) return res.status(404).json(NOT_FOUND);
+      const docs = current.documents || [];
+      if (!docs.length) return res.status(404).json(NOT_FOUND);
+
+      const volumes = req.body?.volumes;
+      if (!Array.isArray(volumes) || volumes.length !== docs.length) {
+        return res.status(400).json({ error: 'List every volume exactly once' });
+      }
+      const seen = new Set();
+      const next = [];
+      for (const v of volumes) {
+        const from = volumeNumber(v && v.from);
+        if (!from || from > docs.length || seen.has(from)) {
+          return res.status(400).json({ error: 'List every volume exactly once' });
+        }
+        seen.add(from);
+        const doc = { ...docs[from - 1] };
+        if (Object.hasOwn(v, 'label')) doc.label = cleanLabel(v.label);
+        next.push(doc);
+      }
+
+      // Only if the volumes are still the ones we read (same keys, same count).
+      const keys = docs.map(d => d.key);
+      const result = await Book.updateOne(
+        { _id: id, documents: { $size: keys.length }, 'documents.key': { $all: keys } },
+        { $set: { documents: next } },
+        { runValidators: true }
+      );
+      if (!result.matchedCount) return res.status(409).json({ error: 'The volumes changed; reload and try again' });
+      return res.status(200).json(await BookService.getBookById(id, { includeOnlineOnly: true }));
+    } catch (err) {
+      console.error('reorderDocuments error:', err);
+      return res.status(500).json({ error: 'Failed to save the volumes' });
     }
   }
 }

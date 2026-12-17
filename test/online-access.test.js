@@ -18,6 +18,7 @@ const app = require('../app');
 const User = require('../models/users.model');
 const Book = require('../models/book.model');
 const Category = require('../models/category.model');
+const Subject = require('../models/subject.model');
 const tokenService = require('../services/token.service');
 
 // ---- B2 stub: objects live in a Map, signed URLs are fake ----
@@ -59,21 +60,35 @@ before(async () => {
 
   const category = await Category.create({ title: 'الفقه', normalizedTitle: 'الفقه' });
   ids.category = category._id.toString();
+  // The online library's own tree (D6): same title as a catalogue category, still a different one.
+  const onlineSubject = await Subject.create({ title: 'فقه شافعي', normalizedTitle: 'فقه شافعي', scope: 'online' });
+  const catalogueSubject = await Subject.create({ title: 'فقه شافعي', normalizedTitle: 'فقه شافعي' });
+  const onlineCategory = await Category.create({
+    title: 'الفقه', normalizedTitle: 'الفقه', scope: 'online',
+    subjects: [{ _id: onlineSubject._id, title: onlineSubject.title, normalizedTitle: onlineSubject.normalizedTitle }]
+  });
+  ids.onlineCategory = onlineCategory._id.toString();
+  ids.onlineSubject = onlineSubject._id.toString();
+  ids.catalogueSubject = catalogueSubject._id.toString();
 
   const publicDoc = await Book.create({
     title: 'كتاب عام مع ملف', category, visibility: 'public',
     address: { roomNumber: '1', wallNumber: 'أ', shelfNumber: '1', bookNumber: '1' },
-    document: { key: 'books/public/a.pdf', fileName: 'عام.pdf', sizeBytes: 100 }
+    documents: [{ key: 'books/public/a.pdf', fileName: 'عام.pdf', sizeBytes: 100 }]
   });
   const publicNoDoc = await Book.create({
     title: 'كتاب عام بلا ملف', category,
     address: { roomNumber: '1', wallNumber: 'أ', shelfNumber: '1', bookNumber: '2' }
   });
   const onlineOnly = await Book.create({
-    title: SECRET_TITLE, category, visibility: 'online_only',
+    title: SECRET_TITLE, category: onlineCategory, subject: onlineSubject, visibility: 'online_only',
     // An address on an online_only book must still never surface in the location views.
     address: { roomNumber: '99', wallNumber: 'ز', shelfNumber: '1', bookNumber: '1' },
-    document: { key: 'books/secret/b.pdf', fileName: 'سري.pdf', sizeBytes: 200 }
+    // Two volumes.
+    documents: [
+      { key: 'books/secret/b.pdf', fileName: 'سري 1.pdf', label: 'الجزء الأول', sizeBytes: 200 },
+      { key: 'books/secret/c.pdf', fileName: 'سري 2.pdf', sizeBytes: 300 }
+    ]
   });
   // A book saved before `visibility` existed counts as public.
   await Book.collection.insertOne({ title: 'كتاب قديم', category: category._id });
@@ -105,7 +120,7 @@ for (const who of ['anon', 'user']) {
       res = await get(`/books?query=title&searchTerm=${encodeURIComponent('سري')}`, who);
       assert.equal(res.body.filteredCount, 0);
 
-      for (const field of ['visibility', 'document.key', 'roomExact']) {
+      for (const field of ['visibility', 'document.key', 'documents.key', 'documents.0.key', 'documents', 'roomExact']) {
         const value = field === 'roomExact' ? '99' : field === 'visibility' ? 'online' : 'secret';
         const searchTerm = encodeURIComponent(JSON.stringify([{ field, value }]));
         res = await get(`/books?query=advanced&searchTerm=${searchTerm}`, who);
@@ -123,7 +138,9 @@ for (const who of ['anon', 'user']) {
       const ok = await get(`/books/${ids.publicDoc}`, who);
       assert.equal(ok.status, 200);
       assert.equal(ok.body.hasDocument, true);
-      assert.equal(ok.body.document.key, undefined);
+      assert.equal(ok.body.documentCount, 1);
+      assert.equal(ok.body.documents[0].key, undefined);
+      assert.equal(ok.body.document, undefined);
     });
 
     test('statistics, category counts, locations and rooms leave them out', async () => {
@@ -152,6 +169,8 @@ for (const who of ['anon', 'user']) {
         assert.equal(res.status, 404, id);
         noKeyLeak(res);
       }
+      // Every volume of an online_only book is closed, not only the first.
+      assert.equal((await get(`/books/${ids.onlineOnly}/document?v=2`, who)).status, 404);
     });
 
     test('the online library API is closed', async () => {
@@ -171,6 +190,22 @@ for (const who of ['anon', 'user']) {
       assert.equal((await send('post', `/online/books/${ids.onlineOnly}/document/upload-url`, who,
         { fileName: 'a.pdf', contentType: 'application/pdf', sizeBytes: 10 })).status, expected);
       assert.equal((await send('post', `/online/books/${ids.onlineOnly}/document/complete`, who, { key: 'x' })).status, expected);
+      assert.equal((await send('put', `/online/books/${ids.onlineOnly}/documents`, who, { volumes: [] })).status, expected);
+      assert.equal((await send('delete', `/online/books/${ids.onlineOnly}/documents/1`, who)).status, expected);
+    });
+
+    test('the online taxonomy is hidden (404), and the catalogue lists never include it', async () => {
+      assert.equal((await get('/categories?scope=online', who)).status, 404);
+      assert.equal((await get('/subjects?scope=online', who)).status, 404);
+      assert.equal((await get(`/categories/${ids.onlineCategory}`, who)).status, 404);
+      assert.equal((await get(`/subjects/${ids.onlineSubject}`, who)).status, 404);
+      assert.equal((await get(`/categories/${ids.category}`, who)).status, 200);
+
+      const cats = await get('/categories', who);
+      assert.ok(!cats.body.some(c => c._id === ids.onlineCategory));
+      const subjects = await get('/subjects', who);
+      assert.ok(!subjects.body.some(s => s._id === ids.onlineSubject));
+      assert.ok(subjects.body.some(s => s._id === ids.catalogueSubject));
     });
   });
 }
@@ -201,8 +236,37 @@ for (const who of ['reader', 'admin']) {
       const onlyPublic = await get('/online/books?visibility=public', who);
       assert.deepEqual(titles(onlyPublic), ['كتاب عام مع ملف']);
 
-      const byCategory = encodeURIComponent(JSON.stringify([{ field: 'categoryId', value: ids.category }]));
-      assert.equal((await get(`/online/books?query=advanced&searchTerm=${byCategory}`, who)).body.filteredCount, 2);
+      const byCategory = (id) => encodeURIComponent(JSON.stringify([{ field: 'categoryId', value: id }]));
+      assert.equal((await get(`/online/books?query=advanced&searchTerm=${byCategory(ids.category)}`, who)).body.filteredCount, 1);
+      assert.equal((await get(`/online/books?query=advanced&searchTerm=${byCategory(ids.onlineCategory)}`, who)).body.filteredCount, 1);
+
+      assert.equal(secret.documentCount, 2);
+      assert.deepEqual(secret.documents.map(d => d.label), ['الجزء الأول', '']);
+    });
+
+    test('the online taxonomy: only online categories/subjects, counted over the online library', async () => {
+      const cats = await get('/categories?scope=online', who);
+      assert.equal(cats.status, 200);
+      assert.deepEqual(cats.body.map(c => c._id), [ids.onlineCategory]);
+      assert.equal(cats.body[0].booksCount, 1);
+      assert.equal(cats.body[0].subjectBookCounts[ids.onlineSubject], 1);
+
+      const subjects = await get('/subjects?scope=online', who);
+      assert.deepEqual(subjects.body.map(s => s._id), [ids.onlineSubject]);
+      assert.equal((await get(`/categories/${ids.onlineCategory}`, who)).status, 200);
+    });
+
+    test('each volume has its own signed URL; out-of-range volumes are 404', async () => {
+      const v1 = await get(`/books/${ids.onlineOnly}/document`, who);
+      assert.match(v1.body.url, /books\/secret\/b\.pdf/);
+      assert.equal(v1.body.volume, 1);
+      assert.equal(v1.body.volumeCount, 2);
+      const v2 = await get(`/books/${ids.onlineOnly}/document?v=2`, who);
+      assert.match(v2.body.url, /books\/secret\/c\.pdf/);
+      assert.equal(v2.body.volume, 2);
+      for (const v of ['0', '3', '-1', '1.5', 'abc', '']) {
+        assert.equal((await get(`/books/${ids.onlineOnly}/document?v=${v}`, who)).status, 404, `v=${v}`);
+      }
     });
 
     test('GET /online/books/:id and its PDF', async () => {
@@ -233,7 +297,7 @@ describe('admin: managing online books', () => {
 
   test('a new online book defaults to online_only and stays out of the public API', async () => {
     const res = await send('post', '/online/books', 'admin', {
-      title: 'كتاب إلكتروني جديد', category: ids.category, authors: ['مؤلف تجريبي'],
+      title: 'كتاب إلكتروني جديد', category: ids.onlineCategory, authors: ['مؤلف تجريبي'],
       address: { roomNumber: '5' }
     });
     assert.equal(res.status, 201);
@@ -260,7 +324,7 @@ describe('admin: managing online books', () => {
   test('upload: complete checks the key, the size and the PDF signature, and replaces the old file', async () => {
     const ask = () => send('post', `/online/books/${bookId}/document/upload-url`, 'admin',
       { fileName: 'كتاب.pdf', contentType: 'application/pdf', sizeBytes: 1000 });
-    const complete = (key) => send('post', `/online/books/${bookId}/document/complete`, 'admin', { key, fileName: 'كتاب.pdf' });
+    const complete = (key, extra = {}) => send('post', `/online/books/${bookId}/document/complete`, 'admin', { key, fileName: 'كتاب.pdf', ...extra });
 
     const first = await ask();
     assert.equal(first.status, 200);
@@ -283,24 +347,107 @@ describe('admin: managing online books', () => {
     const done = await complete(second.body.key);
     assert.equal(done.status, 200);
     assert.equal(done.body.hasDocument, true);
-    assert.equal(done.body.document.fileName, 'كتاب.pdf');
-    assert.equal(done.body.document.key, undefined);
-    assert.equal((await Book.findById(bookId).lean()).document.key, second.body.key);
+    assert.equal(done.body.documents[0].fileName, 'كتاب.pdf');
+    assert.equal(done.body.documents[0].key, undefined);
+    assert.equal((await Book.findById(bookId).lean()).documents[0].key, second.body.key);
 
-    // Replacing the PDF deletes the previous file
+    // The same completion again (a retried request) attaches it once
+    assert.equal((await complete(second.body.key)).body.documentCount, 1);
+
+    // Another upload becomes the next volume
     const third = await ask();
     objects.set(third.body.key, Buffer.from('%PDF-1.4 ...'));
-    assert.equal((await complete(third.body.key)).status, 200);
-    assert.ok(removed.includes(second.body.key));
+    const appended = await complete(third.body.key, { label: '  الجزء\nالثاني ' });
+    assert.equal(appended.status, 200);
+    assert.equal(appended.body.documentCount, 2);
+    assert.equal(appended.body.documents[1].label, 'الجزء الثاني');
+    assert.ok(!removed.includes(second.body.key));
+
+    // replace=<n> swaps that volume, keeps its label unless a new one is sent, and deletes the old file
+    const fourth = await ask();
+    objects.set(fourth.body.key, Buffer.from('%PDF-1.5 ...'));
+    for (const replace of [0, 3, 'x']) {
+      assert.equal((await complete(fourth.body.key, { replace })).status, 400, `replace=${replace}`);
+    }
+    objects.set(fourth.body.key, Buffer.from('%PDF-1.5 ...'));
+    const replaced = await complete(fourth.body.key, { replace: 2 });
+    assert.equal(replaced.status, 200);
+    assert.equal(replaced.body.documentCount, 2);
+    assert.equal(replaced.body.documents[1].label, 'الجزء الثاني');
+    const keys = (await Book.findById(bookId).lean()).documents.map(d => d.key);
+    assert.deepEqual(keys, [second.body.key, fourth.body.key]);
+    assert.ok(removed.includes(third.body.key));
   });
 
-  test('the existing edit endpoint cannot overwrite or wipe the document', async () => {
-    const before = (await Book.findById(bookId).lean()).document.key;
+  test('volumes: reorder and relabel (every volume exactly once), then remove one', async () => {
+    const url = `/online/books/${bookId}/documents`;
+    const before = (await Book.findById(bookId).lean()).documents.map(d => d.key);
+    for (const volumes of [[], [{ from: 1 }], [{ from: 1 }, { from: 1 }], [{ from: 1 }, { from: 3 }], 'x',
+      [{ from: 1, key: 'books/secret/b.pdf' }, { from: 2 }].slice(0, 1)]) {
+      assert.equal((await send('put', url, 'admin', { volumes })).status, 400, JSON.stringify(volumes));
+    }
+    const res = await send('put', url, 'admin', { volumes: [{ from: 2, label: 'المقدمة' }, { from: 1, key: 'books/secret/b.pdf' }] });
+    assert.equal(res.status, 200);
+    assert.deepEqual(res.body.documents.map(d => d.label), ['المقدمة', '']);
+    assert.deepEqual((await Book.findById(bookId).lean()).documents.map(d => d.key), [before[1], before[0]], 'a key from the client is ignored');
+    noKeyLeak(res);
+
+    assert.equal((await send('delete', `/online/books/${bookId}/documents/3`, 'admin')).status, 404);
+    const del = await send('delete', `/online/books/${bookId}/documents/1`, 'admin');
+    assert.equal(del.status, 200);
+    assert.equal(del.body.documentCount, 1);
+    await new Promise(r => setImmediate(r));
+    assert.ok(removed.includes(before[1]));
+    assert.deepEqual((await Book.findById(bookId).lean()).documents.map(d => d.key), [before[0]]);
+  });
+
+  test('D6: online books use the online tree, catalogue books the catalogue tree', async () => {
+    // An id from the other tree is refused, on create and on update, from either form
+    assert.equal((await send('post', '/online/books', 'admin', { title: 'x', category: ids.category })).status, 400);
+    assert.equal((await send('post', '/online/books', 'admin', { title: 'x', category: ids.onlineCategory, subject: ids.catalogueSubject })).status, 400);
+    assert.equal((await send('put', `/online/books/${bookId}`, 'admin', { category: ids.category })).status, 400);
+    assert.equal((await send('put', `/books/${bookId}`, 'admin', { subject: ids.catalogueSubject })).status, 400);
+    assert.equal((await send('post', '/books', 'admin', { title: 'y', category: ids.onlineCategory })).status, 400);
+    assert.equal((await send('put', `/online/books/${bookId}`, 'admin', { subject: ids.onlineSubject })).status, 200);
+
+    // A typed name finds or creates the category in the book's own tree, never the other one
+    const created = await send('post', '/online/books', 'admin', { title: 'z', category: 'الفقه', subject: 'موضوع رقمي جديد' });
+    assert.equal(created.status, 201);
+    assert.equal(created.body.category._id, ids.onlineCategory);
+    assert.equal((await Subject.findById(created.body.subject._id).lean()).scope, 'online');
+    const catalogueBook = await send('post', '/books', 'admin', { title: 'w', category: 'الفقه' });
+    assert.equal(catalogueBook.body.category._id, ids.category);
+    await Book.deleteMany({ _id: { $in: [created.body._id, catalogueBook.body._id] } });
+
+    // POST /categories and /subjects: scope only at creation; same title, separate records
+    const cat = await send('post', '/categories', 'admin', { title: 'الفقه', scope: 'online' });
+    assert.equal(cat.body._id, ids.onlineCategory);
+    const newCat = await send('post', '/categories', 'admin', { title: 'تصنيف رقمي', scope: 'online' });
+    assert.equal(newCat.body.scope, 'online');
+    const sub = await send('post', '/subjects', 'admin', { title: 'فقه شافعي' });
+    assert.equal(sub.body._id, ids.catalogueSubject);
+
+    // A category only lists subjects of its own tree
+    const put = (id, subjects) => send('put', `/categories/${id}`, 'admin', { title: 'الفقه', subjects });
+    assert.equal((await put(ids.category, [{ _id: ids.onlineSubject, title: 'فقه شافعي' }])).status, 400);
+    assert.equal((await put(ids.onlineCategory, [ids.catalogueSubject])).status, 400);
+    assert.equal((await put(ids.onlineCategory, [{ _id: ids.onlineSubject, title: 'فقه شافعي' }])).status, 200);
+    const unchanged = await send('put', `/categories/${ids.onlineCategory}`, 'admin', { title: 'الفقه', scope: 'catalogue' });
+    assert.equal(unchanged.body.scope, 'online', 'scope never changes after creation');
+
+    // Bulk updates work on the catalogue only
+    const bulk = await send('post', '/books/bulk-update-subjects', 'admin',
+      { shelfNumber: '1', bookNumberFrom: 1, bookNumberTo: 2, subjectId: ids.onlineSubject });
+    assert.ok(bulk.status >= 400, `bulk update with an online subject: ${bulk.status}`);
+  });
+
+  test('the existing edit endpoint cannot overwrite or wipe the documents', async () => {
+    const before = (await Book.findById(bookId).lean()).documents.map(d => d.key);
     const res = await send('put', `/books/${bookId}`, 'admin', {
-      title: 'كتاب إلكتروني جديد', document: { fileName: 'x.pdf' }, hasDocument: false
+      title: 'كتاب إلكتروني جديد', document: { fileName: 'x.pdf' }, documents: [], documentCount: 0, hasDocument: false
     });
     assert.equal(res.status, 200);
-    assert.equal((await Book.findById(bookId).lean()).document.key, before);
+    assert.deepEqual((await Book.findById(bookId).lean()).documents.map(d => d.key), before);
     assert.equal((await send('put', `/books/${bookId}`, 'admin', { visibility: 'secret' })).status, 400);
   });
 
@@ -333,12 +480,27 @@ describe('admin: managing online books', () => {
     assert.equal(loc.status, 200);
   });
 
-  test('deleting a book deletes its file in B2', async () => {
-    const key = (await Book.findById(bookId).lean()).document.key;
+  test('deleting a book deletes every volume in B2', async () => {
+    await Book.updateOne({ _id: bookId }, { $push: { documents: { key: `books/${bookId}/extra.pdf`, fileName: 'x.pdf' } } });
+    const keys = (await Book.findById(bookId).lean()).documents.map(d => d.key);
+    assert.equal(keys.length, 2);
     assert.equal((await send('delete', `/online/books/${bookId}`, 'admin')).status, 200);
     await new Promise(r => setImmediate(r));
-    assert.ok(removed.includes(key));
+    for (const key of keys) assert.ok(removed.includes(key), key);
     assert.equal(await Book.exists({ _id: bookId }), null);
+  });
+
+  test('backfillDocuments moves an old single `document` into volume 1, once', async () => {
+    const { insertedId } = await Book.collection.insertOne({
+      title: 'كتاب قديم بملف', category: new mongoose.Types.ObjectId(ids.category),
+      document: { key: 'books/old/x.pdf', fileName: 'x.pdf', sizeBytes: 5 }
+    });
+    assert.equal(await Book.backfillDocuments(), 1);
+    assert.equal(await Book.backfillDocuments(), 0);
+    const raw = await Book.collection.findOne({ _id: insertedId });
+    assert.equal(raw.document, undefined);
+    assert.deepEqual(raw.documents.map(d => d.key), ['books/old/x.pdf']);
+    await Book.collection.deleteOne({ _id: insertedId });
   });
 });
 

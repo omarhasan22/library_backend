@@ -21,38 +21,50 @@ function parsePageCount(value) {
   return Number.isNaN(n) || n < 1 ? null : n;
 }
 
-// Fields the client may never set directly on a book. `document` is only set by the upload-complete
-// endpoint after the file has been checked in B2 (the forms receive it without its key, so sending it
-// back would otherwise wipe the key).
+// Fields the client may never set directly on a book. `documents` is only changed by the online
+// document endpoints after each file has been checked in B2 (the forms receive it without its keys, so
+// sending it back would otherwise wipe them).
 const PROTECTED_BOOK_FIELDS = new Set([
-  '_id', '__v', 'createdAt', 'updatedAt', 'sortKeys', 'normalizedTitle', 'document', 'hasDocument'
+  '_id', '__v', 'createdAt', 'updatedAt', 'sortKeys', 'normalizedTitle',
+  'document', 'documents', 'hasDocument', 'documentCount'
 ]);
+
+// Categories and subjects belong to one of two separate trees (D6): the physical catalogue, or the
+// online library's own. A missing scope is the catalogue.
+const SCOPES = ['catalogue', 'online'];
+const scopeFilter = (scope) => (scope === 'online' ? { scope: 'online' } : { scope: { $ne: 'online' } });
+const parseScope = (value) => (value === 'online' ? 'online' : 'catalogue');
 
 const VISIBILITIES = ['public', 'online_only'];
 
 // Books the public API may return. `$ne` (not `visibility: 'public'`) so books saved before the field
 // existed count as public even before the startup backfill has run.
 const PUBLIC_FILTER = Object.freeze({ visibility: { $ne: 'online_only' } });
-// Books in the online library: every book that has a document, public or online_only.
-const ONLINE_FILTER = Object.freeze({ 'document.key': { $exists: true } });
+// Books in the online library: every book that has at least one document, public or online_only.
+const ONLINE_FILTER = Object.freeze({ 'documents.0.key': { $exists: true } });
 
 function withBase(base, filter) {
   return filter ? { $and: [base, filter] } : { ...base };
 }
 
-// A book as the API returns it: never the B2 object key, plus a hasDocument flag.
+// A document (volume) as the API returns it: never the B2 object key.
+function publicDocument(doc) {
+  return {
+    label: doc.label || '',
+    fileName: doc.fileName,
+    sizeBytes: doc.sizeBytes,
+    pageCount: doc.pageCount,
+    uploadedAt: doc.uploadedAt
+  };
+}
+
+// A book as the API returns it: its documents without the B2 keys, plus hasDocument / documentCount.
 function toPublicBook(book) {
   if (!book) return book;
-  const { document, ...rest } = book;
-  const out = { ...rest, visibility: rest.visibility || 'public', hasDocument: !!(document && document.key) };
-  if (document && document.key) {
-    out.document = {
-      fileName: document.fileName,
-      sizeBytes: document.sizeBytes,
-      pageCount: document.pageCount,
-      uploadedAt: document.uploadedAt
-    };
-  }
+  const { document, documents, ...rest } = book;
+  const docs = (documents || []).filter(d => d && d.key);
+  const out = { ...rest, visibility: rest.visibility || 'public', hasDocument: docs.length > 0, documentCount: docs.length };
+  if (docs.length) out.documents = docs.map(publicDocument);
   return out;
 }
 
@@ -209,16 +221,24 @@ const LIST_PROJECTION = {
     address: 1,
     imageUrl: 1,
     visibility: { $ifNull: ['$visibility', 'public'] },
-    hasDocument: { $ne: [{ $ifNull: ['$document.key', null] }, null] },
-    // Document metadata without the B2 key.
-    document: {
+    hasDocument: { $gt: [{ $size: { $ifNull: ['$documents', []] } }, 0] },
+    documentCount: { $size: { $ifNull: ['$documents', []] } },
+    // Document (volume) metadata without the B2 keys.
+    documents: {
       $cond: [
-        { $ne: [{ $ifNull: ['$document.key', null] }, null] },
+        { $gt: [{ $size: { $ifNull: ['$documents', []] } }, 0] },
         {
-          fileName: '$document.fileName',
-          sizeBytes: '$document.sizeBytes',
-          pageCount: '$document.pageCount',
-          uploadedAt: '$document.uploadedAt'
+          $map: {
+            input: '$documents',
+            as: 'd',
+            in: {
+              label: { $ifNull: ['$$d.label', ''] },
+              fileName: '$$d.fileName',
+              sizeBytes: '$$d.sizeBytes',
+              pageCount: '$$d.pageCount',
+              uploadedAt: '$$d.uploadedAt'
+            }
+          }
         },
         '$$REMOVE'
       ]
@@ -306,7 +326,10 @@ class BookService {
 
   // Resolves a reference field from the client: ObjectId strings / {_id} objects are used directly,
   // names/titles are looked up by their normalized form and created if missing.
-  async resolveEntity(data, Model, field, filter = {}) {
+  //   filter    - limits the lookup (and, unless `create` is given, is copied onto a created record)
+  //   create    - fields set on a created record (when `filter` holds operators such as $ne)
+  //   checkIds  - ids must exist and match `filter` too (a category/subject from the other tree is refused)
+  async resolveEntity(data, Model, field, filter = {}, { create, checkIds = false } = {}) {
     if (!data) return null;
 
     const isOriginalInputArray = Array.isArray(data);
@@ -324,19 +347,28 @@ class BookService {
 
       let doc = await Model.findOne(query);
       if (!doc) {
-        const newDoc = { ...filter, [field]: value };
+        const newDoc = { ...(create || filter), [field]: value };
         if (normalizedField) newDoc[normalizedField] = normalizeArabicText(value);
         doc = await new Model(newDoc).save();
       }
       return doc._id;
     };
 
+    const checked = async (id) => {
+      if (checkIds && !(await Model.exists({ _id: id, ...filter }))) {
+        const err = new Error(`${Model.modelName} does not belong to this catalogue`);
+        err.status = 400;
+        throw err;
+      }
+      return id;
+    };
+
     // Sequential on purpose: the same new name twice in one array must create one record.
     for (const item of dataArray) {
       if (typeof item === 'string' && mongoose.Types.ObjectId.isValid(item.replace(/"/g, ''))) {
-        ids.push(item.replace(/"/g, ''));
+        ids.push(await checked(item.replace(/"/g, '')));
       } else if (typeof item === 'object' && item !== null && item._id && mongoose.Types.ObjectId.isValid(item._id)) {
-        ids.push(item._id);
+        ids.push(await checked(item._id));
       } else if (typeof item === 'object' && item !== null && item[field]) {
         ids.push(await findOrCreate(item[field]));
       } else if (typeof item === 'string' && item.replace(/"/g, '')) {
@@ -348,15 +380,33 @@ class BookService {
   }
 
   // Resolves every reference field present in bookData, in parallel (fields are independent).
-  async resolveReferences(bookData) {
+  // Category and subject come from the tree of `taxonomyScope` only (D6): a name finds or creates one in
+  // that tree, and an id from the other tree is refused.
+  async resolveReferences(bookData, { taxonomyScope = 'catalogue' } = {}) {
     const entries = Object.entries(REFERENCE_FIELDS).filter(([key]) => bookData[key]);
-    const values = await Promise.all(entries.map(([key, [Model, field, filter]]) =>
-      this.resolveEntity(bookData[key], Model, field, filter)));
+    const values = await Promise.all(entries.map(([key, [Model, field, filter]]) => {
+      if (key === 'category' || key === 'subject') {
+        return this.resolveEntity(bookData[key], Model, field, scopeFilter(taxonomyScope), {
+          create: taxonomyScope === 'online' ? { scope: 'online' } : {},
+          checkIds: true
+        });
+      }
+      return this.resolveEntity(bookData[key], Model, field, filter);
+    }));
     return Object.fromEntries(entries.map(([key], i) => [key, values[i]]));
   }
 
-  async createBook(bookData) {
-    const refs = await this.resolveReferences(bookData);
+  // The tree a book's category/subject belong to: that of its current category ('catalogue' if none).
+  async bookTaxonomyScope(id) {
+    const book = await BookModel.findById(id).select('category').lean();
+    if (!book || !book.category) return 'catalogue';
+    const category = await Category.findById(book.category).select('scope').lean();
+    return parseScope(category && category.scope);
+  }
+
+  // taxonomyScope: 'catalogue' for the physical catalogue's forms, 'online' for the online library's.
+  async createBook(bookData, { taxonomyScope = 'catalogue' } = {}) {
+    const refs = await this.resolveReferences(bookData, { taxonomyScope });
 
     const bookObj = {
       title: bookData.title,
@@ -390,6 +440,8 @@ class BookService {
     return this.getBookById(book._id, { includeOnlineOnly: true });
   }
 
+  // The category/subject must stay in the book's own tree (that of its current category), whichever
+  // form edits it.
   async updateBook(id, bookData) {
     if (!mongoose.Types.ObjectId.isValid(String(id))) return null;
     const updatePayload = { ...bookData };
@@ -416,7 +468,8 @@ class BookService {
       throw new Error(`Invalid visibility. Allowed values: ${VISIBILITIES.join(', ')}`);
     }
 
-    Object.assign(updatePayload, await this.resolveReferences(bookData));
+    const taxonomyScope = (bookData.category || bookData.subject) ? await this.bookTaxonomyScope(id) : 'catalogue';
+    Object.assign(updatePayload, await this.resolveReferences(bookData, { taxonomyScope }));
 
     const updatedBook = await BookModel.findByIdAndUpdate(id, updatePayload, { new: true });
     if (!updatedBook) return null;
@@ -480,8 +533,9 @@ class BookService {
         const cfg = searchFieldConfig(field);
         if (cfg) return fieldCondition(cfg, raw, normalizeArabicText(raw));
         // Unknown field: match it literally if it's a plain field name, otherwise match nothing.
-        // Never on visibility/document: those must not be probed through search.
-        if (typeof field === 'string' && /^[A-Za-z_][\w.]*$/.test(field) && !/^(visibility|document)\b/.test(field)) {
+        // Never on visibility/document(s): those must not be probed through search (`documents.key`
+        // would leak the B2 keys; `\b` alone doesn't stop "documents").
+        if (typeof field === 'string' && /^[A-Za-z_][\w.]*$/.test(field) && !/^(visibility|documents?)\b/.test(field)) {
           return { [field]: { $regex: escapeRegex(raw), $options: 'i' } };
         }
         return { _id: null };
@@ -941,8 +995,10 @@ class BookService {
         throw new Error('User ID is required');
       }
 
-      // Validate subject exists
-      const subject = await Subject.findById(subjectId);
+      // Validate subject exists (bulk updates work on the physical catalogue, so a catalogue subject)
+      const subject = mongoose.Types.ObjectId.isValid(String(subjectId))
+        ? await Subject.findOne({ _id: subjectId, ...scopeFilter('catalogue') })
+        : null;
       if (!subject) {
         throw new Error('Subject not found');
       }
@@ -1090,8 +1146,10 @@ class BookService {
         throw new Error('User ID is required');
       }
 
-      // Validate category exists
-      const category = await Category.findById(categoryId);
+      // Validate category exists (bulk updates work on the physical catalogue, so a catalogue category)
+      const category = mongoose.Types.ObjectId.isValid(String(categoryId))
+        ? await Category.findOne({ _id: categoryId, ...scopeFilter('catalogue') })
+        : null;
       if (!category) {
         throw new Error('Category not found');
       }
@@ -1410,21 +1468,23 @@ class BookService {
     return toPublicBook(book);
   }
 
-  // The raw book (with the document key), for the document endpoints. Any visibility.
+  // The raw book (with the document keys), for the document endpoints. Any visibility.
   async getBookDocumentInfo(id) {
     if (!mongoose.Types.ObjectId.isValid(String(id))) return null;
-    return BookModel.findById(id).select('visibility document title').lean();
+    return BookModel.findById(id).select('visibility documents title').lean();
   }
 
   async deleteBook(id) {
     if (!mongoose.Types.ObjectId.isValid(String(id))) return null;
     const deleted = await BookModel.findByIdAndDelete(id);
 
-    // Remove the book's PDF from B2. Best effort: the book is already gone, so a failure is logged
+    // Remove every volume's PDF from B2. Best effort: the book is already gone, so a failure is logged
     // with the key (for manual cleanup) instead of failing the request.
-    if (deleted && deleted.document && deleted.document.key && storage.isConfigured()) {
-      storage.remove(deleted.document.key).catch(err =>
-        console.error(`Failed to delete B2 object ${deleted.document.key}:`, err));
+    if (deleted && storage.isConfigured()) {
+      for (const doc of deleted.documents || []) {
+        if (!doc || !doc.key) continue;
+        storage.remove(doc.key).catch(err => console.error(`Failed to delete B2 object ${doc.key}:`, err));
+      }
     }
 
     // Remove the cover image, but only if it really is a file inside assets/books.
@@ -1442,11 +1502,13 @@ class BookService {
     return deleted;
   }
 
-  // Categories with their subjects (ids, as before) plus book counts: booksCount per category and
-  // subjectBookCounts { subjectId: n } for the books filed under that category and subject.
-  async getCategories() {
+  // Categories of one tree with their subjects (ids, as before) plus book counts: booksCount per
+  // category and subjectBookCounts { subjectId: n } for the books filed under that category and subject.
+  // Catalogue: public books. Online: books in the online library.
+  async getCategories(scope = 'catalogue') {
     const [categories, counts] = await Promise.all([
       Category.aggregate([
+        { $match: scopeFilter(scope) },
         {
           $project: {
             title: 1,
@@ -1455,9 +1517,8 @@ class BookService {
           }
         }
       ]),
-      // Public books only.
       BookModel.aggregate([
-        { $match: PUBLIC_FILTER },
+        { $match: scope === 'online' ? ONLINE_FILTER : PUBLIC_FILTER },
         { $group: { _id: { c: '$category', s: '$subject' }, n: { $sum: 1 } } }
       ])
     ]);
@@ -1533,32 +1594,38 @@ class BookService {
   }
 
 
+  // Finds or creates a category in one tree; the same title in the other tree is a different category.
   async createCategory(categoryData) {
     const { title } = categoryData;
+    const scope = parseScope(categoryData.scope);
     const normalizedTitle = normalizeArabicText(title);
-    let category = await Category.findOne({ normalizedTitle }); // CHANGE THIS
+    let category = await Category.findOne({ normalizedTitle, ...scopeFilter(scope) });
     if (!category) {
       category = new Category({
         title,
-        normalizedTitle
+        normalizedTitle,
+        scope
       });
       await category.save();
     }
     return category;
   }
 
-  async getsubjects() {
-    return await Subject.find().lean();
+  async getsubjects(scope = 'catalogue') {
+    return await Subject.find(scopeFilter(scope)).lean();
   }
 
+  // Finds or creates a subject in one tree; the same title in the other tree is a different subject.
   async createSubject(subjectData) {
     const { title } = subjectData;
+    const scope = parseScope(subjectData.scope);
     const normalizedTitle = normalizeArabicText(title);
-    let subject = await Subject.findOne({ normalizedTitle }); // CHANGE THIS
+    let subject = await Subject.findOne({ normalizedTitle, ...scopeFilter(scope) });
     if (!subject) {
       subject = new Subject({
         title,
-        normalizedTitle
+        normalizedTitle,
+        scope
       });
       await subject.save();
     }
@@ -1606,4 +1673,7 @@ class BookService {
 
 module.exports = {
   BookService: new BookService(),
+  scopeFilter,
+  parseScope,
+  SCOPES
 };

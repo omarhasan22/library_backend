@@ -118,17 +118,20 @@ const BookSchema = new mongoose.Schema({
     default: 'public'
   },
 
-  // The book's PDF in Backblaze B2 (private bucket). Only the object key and metadata live here;
-  // the file itself is never stored in MongoDB or on the server's disk.
-  document: {
-    type: new mongoose.Schema({
+  // The book's PDFs in Backblaze B2 (private bucket), in reading order: one entry per volume, so a
+  // multi-volume book stays one book (volume n = documents[n - 1]). Only the object keys and metadata
+  // live here; the files themselves are never stored in MongoDB or on the server's disk.
+  documents: {
+    type: [new mongoose.Schema({
       key: { type: String, required: true },
       fileName: { type: String, trim: true },
+      // Shown in the reader's volume picker ("الجزء 1", "المقدمة"); empty means "الجزء n".
+      label: { type: String, trim: true, maxlength: 120 },
       sizeBytes: { type: Number, min: 0 },
       pageCount: { type: Number, min: 1 },
       uploadedAt: { type: Date, default: Date.now }
-    }, { _id: false }),
-    required: false
+    }, { _id: false })],
+    default: undefined
   },
 
   // Precomputed sortable keys for the address fields, maintained by the
@@ -200,9 +203,26 @@ BookSchema.statics.backfillVisibility = async function () {
   return res.modifiedCount || 0;
 };
 
+// One-time, idempotent backfill: books from before multi-volume support kept their single PDF in
+// `document`; it becomes volume 1 of `documents`. Uses the raw collection because `document` is no
+// longer in the schema.
+BookSchema.statics.backfillDocuments = async function () {
+  const old = await this.collection.find({ 'document.key': { $exists: true } }).project({ document: 1, documents: 1 }).toArray();
+  if (!old.length) return 0;
+  const ops = old.map(doc => {
+    const have = (doc.documents || []).some(d => d && d.key === doc.document.key);
+    const update = have
+      ? { $unset: { document: '' } }
+      : { $push: { documents: { $each: [doc.document], $position: 0 } }, $unset: { document: '' } };
+    return { updateOne: { filter: { _id: doc._id }, update } };
+  });
+  await this.collection.bulkWrite(ops, { ordered: false });
+  return ops.length;
+};
+
 // Single field indexes
 BookSchema.index({ visibility: 1 });
-BookSchema.index({ 'document.key': 1 }, { sparse: true });
+BookSchema.index({ 'documents.key': 1 }, { sparse: true });
 BookSchema.index({ normalizedTitle: 1 });
 BookSchema.index({ category: 1 });
 BookSchema.index({ subject: 1 });

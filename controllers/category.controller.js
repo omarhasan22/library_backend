@@ -1,4 +1,8 @@
+const mongoose = require('mongoose');
 const Category = require('../models/category.model');
+const Subject = require('../models/subject.model');
+const { scopeFilter, parseScope } = require('../services/book.service');
+const { hasOnlineAccess } = require('../middlewares/authenticate');
 const { normalizeArabicText, parsePagination, buildNameSearch } = require('../utils/text');
 
 class CategoryController {
@@ -29,7 +33,8 @@ class CategoryController {
    async getCategoryById(req, res) {
       try {
          const category = await Category.findById(req.params.id);
-         if (!category) {
+         // An online-library category is hidden from everyone without online access, like its books.
+         if (!category || (category.scope === 'online' && !hasOnlineAccess(req.user))) {
             return res.status(404).json({ error: 'Category not found' });
          }
          res.json(category);
@@ -76,6 +81,20 @@ class CategoryController {
          };
 
          if (subjects !== undefined) {
+            // A category only lists subjects of its own tree (D6).
+            const current = await Category.findById(req.params.id).select('scope').lean();
+            if (!current) {
+               return res.status(404).json({ error: 'Category not found' });
+            }
+            const ids = (Array.isArray(subjects) ? subjects : []).map(s => String(s && s._id ? s._id : s));
+            if (!Array.isArray(subjects) || ids.some(id => !mongoose.Types.ObjectId.isValid(id))) {
+               return res.status(400).json({ error: 'Invalid subjects' });
+            }
+            const unique = [...new Set(ids)];
+            const sameTree = await Subject.countDocuments({ _id: { $in: unique }, ...scopeFilter(parseScope(current.scope)) });
+            if (sameTree !== unique.length) {
+               return res.status(400).json({ error: 'Subject does not belong to this catalogue' });
+            }
             updateData.subjects = subjects;
          }
 

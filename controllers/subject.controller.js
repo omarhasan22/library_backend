@@ -1,4 +1,5 @@
 const Subject = require('../models/subject.model');
+const { hasOnlineAccess } = require('../middlewares/authenticate');
 const { normalizeArabicText, parsePagination, buildNameSearch } = require('../utils/text');
 
 class SubjectController {
@@ -29,7 +30,8 @@ class SubjectController {
    async getSubjectById(req, res) {
       try {
          const subject = await Subject.findById(req.params.id);
-         if (!subject) {
+         // An online-library subject is hidden from everyone without online access, like its books.
+         if (!subject || (subject.scope === 'online' && !hasOnlineAccess(req.user))) {
             return res.status(404).json({ error: 'Subject not found' });
          }
          res.json(subject);

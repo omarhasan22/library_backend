@@ -93,6 +93,14 @@ if (isMain) {
 			} catch (err) {
 				console.error('❌ Visibility backfill failed:', err);
 			}
+			try {
+				const backfilled = await Book.backfillDocuments();
+				if (backfilled) {
+					console.log(`✅ Moved the PDF of ${backfilled} books into their volumes list`);
+				}
+			} catch (err) {
+				console.error('❌ Documents backfill failed:', err);
+			}
 		})
 		.catch((err) => console.error('❌ MongoDB connection error:', err));
 }

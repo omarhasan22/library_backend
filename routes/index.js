@@ -6,7 +6,7 @@ const User = require('../models/users.model');
 const registrationCtrl = require('../controllers/registration.controller');
 const loginCtrl = require('../controllers/login.controller');
 const refreshCtrl = require('../controllers/refresh.controller');
-const { isAuthenticate, optionalAuthenticate, requireAdmin, requirePermission } = require('../middlewares/authenticate');
+const { isAuthenticate, optionalAuthenticate, requireAdmin, requirePermission, hasOnlineAccess } = require('../middlewares/authenticate');
 
 const bookController = require('../controllers/book.controller');
 const BorrowController = require('../controllers/borrow.controller');
@@ -24,6 +24,17 @@ const admin = [isAuthenticate, requireAdmin];
 // The online library (online_only books): admins and users with the 'online_library' permission.
 // Anyone else gets 404.
 const online = [isAuthenticate, requirePermission('online_library')];
+
+// ?scope=online asks for the online library's own categories/subjects (D6): online library users
+// only; anyone else gets 404, as for the rest of the online library. The token is only looked at for
+// that scope, so the public lists behave exactly as before for every visitor.
+const onlineScope = (req, res, next) => {
+  if (req.query.scope !== 'online') return next();
+  return optionalAuthenticate(req, res, () => {
+    if (!hasOnlineAccess(req.user)) return res.status(404).json({ error: 'Not found' });
+    return next();
+  });
+};
 
 // Slow down password guessing / account spam.
 const authLimiter = rateLimit({
@@ -116,22 +127,24 @@ router.put('/online/books/:id', admin, OnlineController.updateBook);
 router.delete('/online/books/:id', admin, OnlineController.deleteBook);
 router.post('/online/books/:id/document/upload-url', admin, OnlineController.createUploadUrl);
 router.post('/online/books/:id/document/complete', admin, OnlineController.completeUpload);
+router.put('/online/books/:id/documents', admin, OnlineController.reorderDocuments);
+router.delete('/online/books/:id/documents/:n', admin, OnlineController.removeDocument);
 
 // CATEGORY ROUTES
 // GET/POST /categories use the book controller (array response + Arabic-normalized de-duplication),
 // which is what the frontend expects. Static paths stay above /:id.
-router.get('/categories', bookController.getCategories);
+router.get('/categories', onlineScope, bookController.getCategories);
 router.post('/categories', admin, bookController.createCategory);
 router.get('/categories/stats', CategoryController.getCategoryStats);
-router.get('/categories/:id', CategoryController.getCategoryById);
+router.get('/categories/:id', optionalAuthenticate, CategoryController.getCategoryById);
 router.put('/categories/:id', admin, CategoryController.updateCategory);
 router.delete('/categories/:id', admin, CategoryController.deleteCategory);
 
 // SUBJECT ROUTES
-router.get('/subjects', bookController.getsubjects);
+router.get('/subjects', onlineScope, bookController.getsubjects);
 router.post('/subjects', admin, bookController.createSubject);
 router.get('/subjects/stats', SubjectController.getSubjectStats);
-router.get('/subjects/:id', SubjectController.getSubjectById);
+router.get('/subjects/:id', optionalAuthenticate, SubjectController.getSubjectById);
 router.put('/subjects/:id', admin, SubjectController.updateSubject);
 router.delete('/subjects/:id', admin, SubjectController.deleteSubject);
 
