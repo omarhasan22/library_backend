@@ -52,16 +52,29 @@ module.exports.optionalAuthenticate = async (req, res, next) => {
   }
 };
 
+// Admins and superadmins (a superadmin can do everything an admin can).
+function isAdminRole(user) {
+  return !!user && (user.role === 'admin' || user.role === 'superadmin');
+}
+module.exports.isAdminRole = isAdminRole;
+
 // Must run after isAuthenticate.
 module.exports.requireAdmin = (req, res, next) => {
-  if (req.user && req.user.role === 'admin') return next();
+  if (isAdminRole(req.user)) return next();
   return res.status(403).json({ message: 'Admin access required' });
 };
 
-// True when the user holds the permission. Admins hold every permission.
+// Must run after isAuthenticate. Managing users (roles, online library access) is for superadmins only.
+module.exports.requireSuperadmin = (req, res, next) => {
+  if (req.user && req.user.role === 'superadmin') return next();
+  return res.status(403).json({ message: 'Superadmin access required' });
+};
+
+// True when the user holds the permission. Superadmins hold every permission; admins and users only
+// what a superadmin granted them.
 function hasPermission(user, permission) {
   if (!user) return false;
-  if (user.role === 'admin') return true;
+  if (user.role === 'superadmin') return true;
   return Array.isArray(user.permissions) && user.permissions.includes(permission);
 }
 module.exports.hasPermission = hasPermission;

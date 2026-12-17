@@ -5,6 +5,7 @@ const fs = require('fs'); // For deleting original file
 const sharp = require('sharp'); // For image processing
 const Publisher = require('../models/publisher.model');
 const { parsePagination, buildNameSearch } = require('../utils/text');
+const { isAdminRole, hasOnlineAccess } = require('../middlewares/authenticate');
 
 class BookController {
 
@@ -61,6 +62,8 @@ class BookController {
       // }
       // bookData.imagePath = processedImagePath; // Set the processed image path
 
+      // Only online library users may file a book as online_only; for others it is public.
+      if (!hasOnlineAccess(req.user)) delete bookData.visibility;
       const book = await BookService.createBook(bookData);
       return res.status(201).json(book);
     } catch (err) {
@@ -172,7 +175,10 @@ class BookController {
       // If no new file is uploaded, bookData.imagePath will retain its value from req.body
       // or be undefined, which the service handles.
 
-      const book = await BookService.updateBook(req.params.id, bookData); // Pass bookData including imagePath
+      // Admins without online library access can't see, change or re-file online_only books.
+      const online = hasOnlineAccess(req.user);
+      if (!online) delete bookData.visibility;
+      const book = await BookService.updateBook(req.params.id, bookData, { includeOnlineOnly: online });
       if (!book) return res.status(404).json({ error: 'Book not found' });
       res.status(200).json(book);
     } catch (err) {
@@ -185,7 +191,7 @@ class BookController {
 
   async deleteBook(req, res) {
     try {
-      const book = await BookService.deleteBook(req.params.id);
+      const book = await BookService.deleteBook(req.params.id, { includeOnlineOnly: hasOnlineAccess(req.user) });
       if (!book) return res.status(404).json({ error: 'Book not found' });
       res.status(200).json({ message: 'Book deleted successfully' });
     } catch (err) {
@@ -349,7 +355,7 @@ class BookController {
 
       // If user is not admin, only show their own history
       // If admin, can see all history (pass null to service)
-      const filterUserId = req.user && req.user.role === 'admin' ? null : userId;
+      const filterUserId = isAdminRole(req.user) ? null : userId;
 
       const result = await BookService.getBulkUpdateHistory(
         filterUserId,

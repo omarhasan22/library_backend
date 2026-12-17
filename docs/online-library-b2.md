@@ -2,7 +2,7 @@
 
 The online library stores each book's PDF in a **private** Backblaze B2 bucket. MongoDB keeps only the
 book data and the file's key; nothing is stored on the Render disk. The API hands out short-lived signed
-URLs: the browser uploads straight to B2 (admins) and reads straight from B2 (readers).
+URLs: the browser uploads straight to B2 (admins with online access) and reads straight from B2 (readers).
 
 ## 1. Create the bucket
 
@@ -48,7 +48,7 @@ Bucket → **CORS Rules** → **Use advanced CORS rules** (or `b2 bucket update 
 ]
 ```
 
-- `s3_put` + `content-type`: admins upload PDFs with a signed PUT.
+- `s3_put` + `content-type`: admins with online access upload PDFs with a signed PUT.
 - `s3_get` + `range`, and the exposed `Content-Length` / `Content-Range` / `Accept-Ranges`: the reader
   (pdf.js) downloads only the pages being read.
 - Add `https://www.markzalmostafa.net` too if the site is also served from `www`. Remove
@@ -70,12 +70,35 @@ Never commit these values; `.env` is git-ignored and `.env.example` only has pla
 Until the B2 variables are set, the document endpoints answer 503 and the reader says storage is not
 configured; the rest of the app is unaffected.
 
+## 5. Roles and the first superadmin
+
+| Role | Can do |
+|---|---|
+| `user` | Browse the public library; borrow. |
+| `admin` | Manage the physical library (books, authors, publishers, bulk updates, exports, display screen). |
+| `superadmin` | Everything an admin can, plus the users dashboard (`/admin/users`): promote/demote admins and grant/revoke the online library. Always has the online library. |
+
+The online library is a separate permission, `online_library`, given per account from the users dashboard.
+An admin without it doesn't see `online_only` books anywhere (not even through `/books/:id` edit/delete) and
+can't manage online books; with it, an admin can add, edit, hide/publish and delete them.
+
+A superadmin is never created through the API or the dashboard (and can't be demoted there), so the first
+one, and any later one, is made with a script, run once from a machine that has the production `.env`:
+
+```sh
+NODE_ENV=production node scripts/make-superadmin.js <username-or-email>
+# to undo: NODE_ENV=production node scripts/make-superadmin.js <username-or-email> --demote
+```
+
+Without `NODE_ENV=production` it uses `MONGO_URI_LOCAL`. Before this is run, nobody can open the users
+dashboard, and existing admins no longer see the online library until a superadmin grants it.
+
 ## How it works
 
 - `GET /books/:id/document` returns `{ url, expiresAt }`, a signed GET URL valid for
-  `DOCUMENT_URL_TTL_SECONDS`. Public books: anyone. `online_only` books: admins and users with the
-  `online_library` permission; everyone else gets 404, like a book that doesn't exist.
-- Uploading (admins): `POST /online/books/:id/document/upload-url` → the browser PUTs the file to the
+  `DOCUMENT_URL_TTL_SECONDS`. Public books: anyone. `online_only` books: superadmins, and admins/users
+  with the `online_library` permission; everyone else gets 404, like a book that doesn't exist.
+- Uploading (admins with the online library): `POST /online/books/:id/document/upload-url` → the browser PUTs the file to the
   signed URL (Content-Type and exact size are part of the signature) → `POST …/document/complete`, where
   the API checks the object in B2 (size limit, starts with `%PDF-`) and attaches it to the book. A
   replaced file is deleted. Deleting a book deletes its file.

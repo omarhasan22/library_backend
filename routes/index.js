@@ -6,7 +6,9 @@ const User = require('../models/users.model');
 const registrationCtrl = require('../controllers/registration.controller');
 const loginCtrl = require('../controllers/login.controller');
 const refreshCtrl = require('../controllers/refresh.controller');
-const { isAuthenticate, optionalAuthenticate, requireAdmin, requirePermission } = require('../middlewares/authenticate');
+const {
+  isAuthenticate, optionalAuthenticate, requireAdmin, requireSuperadmin, requirePermission
+} = require('../middlewares/authenticate');
 
 const bookController = require('../controllers/book.controller');
 const BorrowController = require('../controllers/borrow.controller');
@@ -21,9 +23,13 @@ const UsersController = require('../controllers/users.controller');
 
 // Shorthand for routes that change data or expose other users' data.
 const admin = [isAuthenticate, requireAdmin];
-// The online library (online_only books): admins and users with the 'online_library' permission.
+// The online library (online_only books): superadmins, and admins/users granted 'online_library'.
 // Anyone else gets 404.
 const online = [isAuthenticate, requirePermission('online_library')];
+// Managing online books: online library access (404 without it) and an admin role (403 without it).
+const onlineAdmin = [...online, requireAdmin];
+// Managing users: superadmins only.
+const superadmin = [isAuthenticate, requireSuperadmin];
 
 // Slow down password guessing / account spam.
 const authLimiter = rateLimit({
@@ -50,14 +56,17 @@ router.post('/auth/refresh', refreshCtrl.refresh);
 router.get('/auth/profile', isAuthenticate, loginCtrl.getProfile);
 router.put('/auth/profile', isAuthenticate, loginCtrl.updateProfile);
 
-// USERS LIST & PERMISSIONS (admin page /admin/users)
-router.get('/users', admin, UsersController.listUsers);
-router.put('/users/:id/permissions', admin, UsersController.setPermissions);
+// USERS DASHBOARD (superadmin page /admin/users): roles and online library access
+router.get('/users', superadmin, UsersController.listUsers);
+router.put('/users/:id/permissions', superadmin, UsersController.setPermissions);
+router.put('/users/:id/role', superadmin, UsersController.setRole);
 
-// USER ADMIN OPERATIONS (not used by the frontend; admin-only)
-router.post('/users/create', admin, async (req, res) => {
+// USER ADMIN OPERATIONS (not used by the frontend; superadmin-only)
+router.post('/users/create', superadmin, async (req, res) => {
   try {
-    const { email, username, password, role } = req.body;
+    const { email, username, password } = req.body;
+    // Superadmins are only made with scripts/make-superadmin.js.
+    const role = User.ASSIGNABLE_ROLES.includes(req.body.role) ? req.body.role : 'user';
     // The users model pre-save hook hashes the password.
     const result = await User.create({ email, username, password, role });
     res.json({ message: `${result.username} successfully created!` });
@@ -66,9 +75,9 @@ router.post('/users/create', admin, async (req, res) => {
   }
 });
 
-router.get('/users/userId/:userId', admin, loginCtrl.getUser);
+router.get('/users/userId/:userId', superadmin, loginCtrl.getUser);
 
-router.get('/users/:username', admin, async (req, res) => {
+router.get('/users/:username', superadmin, async (req, res) => {
   try {
     const user = await User.findOne({ username: String(req.params.username) }).select('-password');
     if (!user) return res.status(404).json({ error: 'User not found' });
@@ -78,7 +87,7 @@ router.get('/users/:username', admin, async (req, res) => {
   }
 });
 
-router.delete('/users/delete', admin, async (req, res) => {
+router.delete('/users/delete', superadmin, async (req, res) => {
   try {
     const result = await User.deleteOne({ username: String(req.body.username) });
     res.json(result);
@@ -111,11 +120,11 @@ router.delete('/books/:id', admin, bookController.deleteBook);
 // ONLINE LIBRARY ROUTES (books with a PDF in B2; reading needs the permission, managing needs admin)
 router.get('/online/books', online, OnlineController.listBooks);
 router.get('/online/books/:id', online, OnlineController.getBook);
-router.post('/online/books', admin, OnlineController.createBook);
-router.put('/online/books/:id', admin, OnlineController.updateBook);
-router.delete('/online/books/:id', admin, OnlineController.deleteBook);
-router.post('/online/books/:id/document/upload-url', admin, OnlineController.createUploadUrl);
-router.post('/online/books/:id/document/complete', admin, OnlineController.completeUpload);
+router.post('/online/books', onlineAdmin, OnlineController.createBook);
+router.put('/online/books/:id', onlineAdmin, OnlineController.updateBook);
+router.delete('/online/books/:id', onlineAdmin, OnlineController.deleteBook);
+router.post('/online/books/:id/document/upload-url', onlineAdmin, OnlineController.createUploadUrl);
+router.post('/online/books/:id/document/complete', onlineAdmin, OnlineController.completeUpload);
 
 // CATEGORY ROUTES
 // GET/POST /categories use the book controller (array response + Arabic-normalized de-duplication),
