@@ -441,8 +441,8 @@ class BookService {
   }
 
   // The category/subject must stay in the book's own tree (that of its current category), whichever
-  // form edits it.
-  async updateBook(id, bookData) {
+  // form edits it. includeOnlineOnly false: an online_only book is treated as missing (null).
+  async updateBook(id, bookData, { includeOnlineOnly = true } = {}) {
     if (!mongoose.Types.ObjectId.isValid(String(id))) return null;
     const updatePayload = { ...bookData };
 
@@ -471,7 +471,8 @@ class BookService {
     const taxonomyScope = (bookData.category || bookData.subject) ? await this.bookTaxonomyScope(id) : 'catalogue';
     Object.assign(updatePayload, await this.resolveReferences(bookData, { taxonomyScope }));
 
-    const updatedBook = await BookModel.findByIdAndUpdate(id, updatePayload, { new: true });
+    const filter = includeOnlineOnly ? { _id: id } : { _id: id, ...PUBLIC_FILTER };
+    const updatedBook = await BookModel.findOneAndUpdate(filter, updatePayload, { new: true });
     if (!updatedBook) return null;
     return this.getBookById(updatedBook._id, { includeOnlineOnly: true });
   }
@@ -1474,9 +1475,9 @@ class BookService {
     return BookModel.findById(id).select('visibility documents title').lean();
   }
 
-  async deleteBook(id) {
+  async deleteBook(id, { includeOnlineOnly = true } = {}) {
     if (!mongoose.Types.ObjectId.isValid(String(id))) return null;
-    const deleted = await BookModel.findByIdAndDelete(id);
+    const deleted = await BookModel.findOneAndDelete(includeOnlineOnly ? { _id: id } : { _id: id, ...PUBLIC_FILTER });
 
     // Remove every volume's PDF from B2. Best effort: the book is already gone, so a failure is logged
     // with the key (for manual cleanup) instead of failing the request.

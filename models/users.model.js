@@ -11,13 +11,17 @@ const userSchema = new mongoose.Schema({
   },
   username: { type: String, required: true, unique: true },
   password: { type: String, required: true },
-  role: { type: String, enum: ['admin', 'user'], default: 'user' },
-  // Extra capabilities granted by an admin, independent of the role (an admin can also hold them).
+  // superadmin: everything an admin can do, plus managing users (roles and online library access).
+  // There is no API to create one: promote an account with scripts/make-superadmin.js.
+  role: { type: String, enum: ['superadmin', 'admin', 'user'], default: 'user' },
+  // Extra capabilities granted by a superadmin, independent of the role (superadmins have them all).
   // 'online_library': may open the online library, including books marked online_only.
   permissions: { type: [{ type: String, enum: ['online_library'] }], default: [] },
 });
 
 userSchema.statics.PERMISSIONS = ['online_library'];
+// Roles a superadmin may give from the users dashboard (superadmin itself only via the script).
+userSchema.statics.ASSIGNABLE_ROLES = ['admin', 'user'];
 
 userSchema.pre('save', async function (next) {
   if (!this.isModified('password')) return next();

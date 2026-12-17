@@ -2,6 +2,7 @@ const mongoose = require('mongoose');
 const Borrow = require('../models/borrow.model');
 const Book = require('../models/book.model');
 const EmailService = require('./email.service');
+const { isAdminRole } = require('../middlewares/authenticate');
 
 class BorrowService {
   async borrowBook(data) {
@@ -31,7 +32,7 @@ class BorrowService {
     const borrow = await Borrow.findById(borrowId);
     if (!borrow) throw new Error('Borrow record not found');
 
-    if (user && user.role !== 'admin' && String(borrow.user) !== String(user._id)) {
+    if (user && !isAdminRole(user) && String(borrow.user) !== String(user._id)) {
       const err = new Error('You can only return your own borrowed books');
       err.status = 403;
       throw err;

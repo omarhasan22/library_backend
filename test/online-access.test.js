@@ -49,7 +49,12 @@ before(async () => {
   await Book.syncIndexes();
 
   const users = {
-    admin: await User.create({ email: 'admin@test.local', username: 'admin', password: 'pw-admin-1', role: 'admin' }),
+    // superadmin: manages users; always has the online library without holding the permission.
+    super: await User.create({ email: 'super@test.local', username: 'super', password: 'pw-super-1', role: 'superadmin' }),
+    // admin granted the online library: manages online books.
+    admin: await User.create({ email: 'admin@test.local', username: 'admin', password: 'pw-admin-1', role: 'admin', permissions: ['online_library'] }),
+    // admin of the physical library only: no online access, so online_only books don't exist for them.
+    staff: await User.create({ email: 'staff@test.local', username: 'staff', password: 'pw-staff-1', role: 'admin' }),
     user: await User.create({ email: 'user@test.local', username: 'plain', password: 'pw-user-1' }),
     reader: await User.create({ email: 'reader@test.local', username: 'reader', password: 'pw-reader-1', permissions: ['online_library'] })
   };
@@ -106,8 +111,9 @@ after(async () => {
 const titles = (res) => res.body.books.map(b => b.title);
 const noKeyLeak = (res) => assert.ok(!JSON.stringify(res.body).includes('books/secret'), 'response leaks a B2 key');
 
-// The same checks for an anonymous visitor and for a logged-in user without the permission.
-for (const who of ['anon', 'user']) {
+// The same checks for an anonymous visitor, a logged-in user without the permission, and an admin
+// without it.
+for (const who of ['anon', 'user', 'staff']) {
   describe(`${who}: online_only books are invisible`, () => {
     test('GET /books never lists them (plain, searched, or probed through advanced fields)', async () => {
       let res = await get('/books?limit=100', who);
@@ -182,8 +188,8 @@ for (const who of ['anon', 'user']) {
       }
     });
 
-    test('managing online books is refused', async () => {
-      const expected = who === 'anon' ? 401 : 403;
+    test('managing online books is refused (404: the online library does not exist for them)', async () => {
+      const expected = who === 'anon' ? 401 : 404;
       assert.equal((await send('post', '/online/books', who, { title: 'x' })).status, expected);
       assert.equal((await send('put', `/online/books/${ids.onlineOnly}`, who, { visibility: 'public' })).status, expected);
       assert.equal((await send('delete', `/online/books/${ids.onlineOnly}`, who)).status, expected);
@@ -220,7 +226,7 @@ test('an invalid token on the document endpoint is 401 (the client refreshes), n
   assert.equal(res.status, 401);
 });
 
-for (const who of ['reader', 'admin']) {
+for (const who of ['reader', 'admin', 'super']) {
   describe(`${who}: full online library access`, () => {
     test('GET /online/books lists every book with a document, with badges', async () => {
       const res = await get('/online/books?limit=50', who);
@@ -286,6 +292,22 @@ for (const who of ['reader', 'admin']) {
     });
   });
 }
+
+test('staff (admin without online access) cannot see, change or delete online_only books through /books', async () => {
+  // Editing or deleting through the physical library endpoints: 404, like any unknown id.
+  assert.equal((await send('put', `/books/${ids.onlineOnly}`, 'staff', { title: 'x' })).status, 404);
+  assert.equal((await send('delete', `/books/${ids.onlineOnly}`, 'staff')).status, 404);
+  assert.equal((await Book.findById(ids.onlineOnly).lean()).title, SECRET_TITLE);
+
+  // ...and cannot hide a public book from the public site, or create a hidden one.
+  const put = await send('put', `/books/${ids.publicNoDoc}`, 'staff', { visibility: 'online_only' });
+  assert.equal(put.status, 200);
+  assert.equal((await get(`/books/${ids.publicNoDoc}`)).status, 200);
+  const created = await send('post', '/books', 'staff', { title: 'كتاب من المشرف', category: ids.category, visibility: 'online_only' });
+  assert.equal(created.status, 201);
+  assert.equal(created.body.visibility, 'public');
+  await Book.deleteOne({ _id: created.body._id });
+});
 
 test('reader (not admin) cannot manage online books (403)', async () => {
   assert.equal((await send('post', '/online/books', 'reader', { title: 'x' })).status, 403);
@@ -504,28 +526,81 @@ describe('admin: managing online books', () => {
   });
 });
 
-describe('admin: users and permissions', () => {
-  test('only admins list users; passwords are never returned', async () => {
-    assert.equal((await get('/users', 'reader')).status, 403);
-    const res = await get('/users?search=pla', 'admin');
+describe('superadmin: users dashboard', () => {
+  test('only the superadmin can open it (admins and users get 403); passwords are never returned', async () => {
+    for (const who of ['admin', 'staff', 'reader', 'user']) {
+      assert.equal((await get('/users', who)).status, 403, who);
+      assert.equal((await send('put', `/users/${ids.user}/permissions`, who, { permissions: ['online_library'] })).status, 403, who);
+      assert.equal((await send('put', `/users/${ids.user}/role`, who, { role: 'admin' })).status, 403, who);
+    }
+    assert.equal((await get('/users')).status, 401);
+    const res = await get('/users?search=pla', 'super');
     assert.equal(res.status, 200);
     assert.equal(res.body.total, 1);
     assert.equal(res.body.users[0].password, undefined);
   });
 
-  test('granting and revoking online_library takes effect immediately', async () => {
-    assert.equal((await send('put', `/users/${ids.user}/permissions`, 'admin', { permissions: ['superuser'] })).status, 400);
-    assert.equal((await send('put', `/users/${ids.user}/permissions`, 'reader', { permissions: ['online_library'] })).status, 403);
+  test('summary counts and the access filter', async () => {
+    const res = await get('/users?limit=100', 'super');
+    assert.deepEqual(res.body.summary, { users: 5, admins: 2, superadmins: 1, withOnlineAccess: 3 });
+    // superadmins first, then admins, then users
+    assert.deepEqual(res.body.users.map(u => u.role), ['superadmin', 'admin', 'admin', 'user', 'user']);
 
-    const grant = await send('put', `/users/${ids.user}/permissions`, 'admin', { permissions: ['online_library'] });
+    const withAccess = await get('/users?access=with', 'super');
+    assert.deepEqual(withAccess.body.users.map(u => u.username).sort(), ['admin', 'reader', 'super']);
+    const without = await get('/users?access=without', 'super');
+    assert.deepEqual(without.body.users.map(u => u.username).sort(), ['plain', 'staff']);
+    assert.equal(without.body.summary.users, 5, 'summary ignores the filter');
+    const admins = await get('/users?role=admin', 'super');
+    assert.deepEqual(admins.body.users.map(u => u.username).sort(), ['admin', 'staff']);
+  });
+
+  test('granting and revoking online_library takes effect immediately', async () => {
+    assert.equal((await send('put', `/users/${ids.user}/permissions`, 'super', { permissions: ['superuser'] })).status, 400);
+
+    const grant = await send('put', `/users/${ids.user}/permissions`, 'super', { permissions: ['online_library'] });
     assert.equal(grant.status, 200);
     assert.deepEqual(grant.body.permissions, ['online_library']);
     assert.equal((await get('/online/books', 'user')).status, 200);
     assert.equal((await get(`/books/${ids.onlineOnly}/document`, 'user')).status, 200);
 
-    await send('put', `/users/${ids.user}/permissions`, 'admin', { permissions: [] });
+    await send('put', `/users/${ids.user}/permissions`, 'super', { permissions: [] });
     assert.equal((await get('/online/books', 'user')).status, 404);
     assert.equal((await get(`/books/${ids.onlineOnly}/document`, 'user')).status, 404);
+  });
+
+  test('promoting and demoting admins', async () => {
+    const promote = await send('put', `/users/${ids.user}/role`, 'super', { role: 'admin' });
+    assert.equal(promote.status, 200);
+    assert.equal(promote.body.role, 'admin');
+    assert.equal(promote.body.password, undefined);
+    // Takes effect on the next request (the role is read from the database, not the token).
+    assert.equal((await send('post', '/books/export', 'user')).status, 200);
+    // A new admin still has no online library until it is granted.
+    assert.equal((await get('/online/books', 'user')).status, 404);
+
+    const demote = await send('put', `/users/${ids.user}/role`, 'super', { role: 'user' });
+    assert.equal(demote.body.role, 'user');
+    assert.equal((await send('post', '/books/export', 'user')).status, 403);
+  });
+
+  test('no one becomes superadmin through the API, and superadmins cannot be demoted here', async () => {
+    assert.equal((await send('put', `/users/${ids.user}/role`, 'super', { role: 'superadmin' })).status, 400);
+    assert.equal((await send('put', `/users/${ids.super}/role`, 'super', { role: 'user' })).status, 400, 'own role');
+    assert.equal((await send('put', `/users/${RANDOM_ID}/role`, 'super', { role: 'admin' })).status, 404);
+    assert.equal((await send('put', '/users/garbage/role', 'super', { role: 'admin' })).status, 404);
+
+    const other = await User.create({ email: 'super2@test.local', username: 'super2', password: 'pw-super-2', role: 'superadmin' });
+    assert.equal((await send('put', `/users/${other._id}/role`, 'super', { role: 'user' })).status, 400);
+    await User.deleteOne({ _id: other._id });
+
+    // The legacy create endpoint is superadmin-only and never creates a superadmin.
+    const body = { email: 'new@test.local', username: 'newbie', password: 'pw-new-123', role: 'superadmin' };
+    assert.equal((await send('post', '/users/create', 'admin', body)).status, 403);
+    const created = await send('post', '/users/create', 'super', body);
+    assert.ok([200, 201].includes(created.status), String(created.status));
+    assert.equal((await User.findOne({ username: 'newbie' }).lean()).role, 'user');
+    await User.deleteOne({ username: 'newbie' });
   });
 
   test('login returns the permissions', async () => {
