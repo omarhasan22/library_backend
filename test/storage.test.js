@@ -35,6 +35,15 @@ test('download URL: signed, 10 minutes, opens inline as a PDF with the Arabic fi
   assert.ok(Math.abs(new Date(expiresAt) - Date.now() - 600e3) < 5000);
 });
 
+test('download URL: parentheses, quotes and * in the file name are percent-encoded (B2 rejects them raw)', async () => {
+  const { url } = await storage.presignDownload('books/abc/x.pdf', "كتاب (1) it's *new*!.pdf");
+  const disposition = new URL(url).searchParams.get('response-content-disposition');
+  const ext = disposition.split("filename*=UTF-8''")[1];
+  assert.ok(ext, disposition);
+  assert.match(ext, /^[A-Za-z0-9%\-._~]+$/, `only attr-chars and %XX in the encoded name: ${ext}`);
+  assert.equal(decodeURIComponent(ext), "كتاب (1) it's *new*!.pdf");
+});
+
 test('upload URL: signed PUT bound to application/pdf and the exact size, without checksum headers', async () => {
   const { url, headers } = await storage.presignUpload('books/abc/y.pdf', 12345);
   const u = new URL(url);

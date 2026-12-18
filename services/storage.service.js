@@ -45,11 +45,16 @@ function getClient() {
 
 const bucket = () => process.env.B2_BUCKET;
 
+// RFC 5987 ext-value: encodeURIComponent leaves ' ( ) * ! unescaped, but they are not attr-chars, and
+// B2 rejects the signed URL (400 "invalid b2-content-disposition") for a name like "كتاب (1).pdf".
+const encodeExtValue = (s) => encodeURIComponent(s)
+  .replace(/['()*!]/g, ch => '%' + ch.charCodeAt(0).toString(16).toUpperCase());
+
 // RFC 6266 filename for Content-Disposition: ASCII fallback plus the UTF-8 (Arabic) name.
 function contentDisposition(fileName) {
   const name = String(fileName || 'book.pdf').replace(/[\r\n"\\]/g, '');
   const ascii = name.replace(/[^\x20-\x7e]/g, '_') || 'book.pdf';
-  return `inline; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`;
+  return `inline; filename="${ascii}"; filename*=UTF-8''${encodeExtValue(name)}`;
 }
 
 const storage = {
