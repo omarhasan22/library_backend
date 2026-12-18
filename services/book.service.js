@@ -26,7 +26,7 @@ function parsePageCount(value) {
 // sending it back would otherwise wipe them).
 const PROTECTED_BOOK_FIELDS = new Set([
   '_id', '__v', 'createdAt', 'updatedAt', 'sortKeys', 'normalizedTitle',
-  'document', 'documents', 'hasDocument', 'documentCount'
+  'document', 'documents', 'hasDocument', 'documentCount', 'seedKey'
 ]);
 
 // Categories and subjects belong to one of two separate trees (D6): the physical catalogue, or the
@@ -42,6 +42,9 @@ const VISIBILITIES = ['public', 'online_only'];
 const PUBLIC_FILTER = Object.freeze({ visibility: { $ne: 'online_only' } });
 // Books in the online library: every book that has at least one document, public or online_only.
 const ONLINE_FILTER = Object.freeze({ 'documents.0.key': { $exists: true } });
+// Online-only records still waiting for their PDF (seeded records, or a book whose upload never
+// finished). Admins only (D12): they are not in the online library yet.
+const NO_DOCUMENT_FILTER = Object.freeze({ visibility: 'online_only', 'documents.0.key': { $exists: false } });
 
 function withBase(base, filter) {
   return filter ? { $and: [base, filter] } : { ...base };
@@ -61,7 +64,8 @@ function publicDocument(doc) {
 // A book as the API returns it: its documents without the B2 keys, plus hasDocument / documentCount.
 function toPublicBook(book) {
   if (!book) return book;
-  const { document, documents, ...rest } = book;
+  // seedKey is the seeding scripts' bookkeeping, not part of the API.
+  const { document, documents, seedKey, ...rest } = book;
   const docs = (documents || []).filter(d => d && d.key);
   const out = { ...rest, visibility: rest.visibility || 'public', hasDocument: docs.length > 0, documentCount: docs.length };
   if (docs.length) out.documents = docs.map(publicDocument);
@@ -560,7 +564,7 @@ class BookService {
     limit = 30,
     sortDirection = 'asc',
     sort = '',
-    { scope = 'public', visibility = '' } = {}
+    { scope = 'public', visibility = '', documents = '' } = {}
   ) {
     page = Math.max(1, Number(page) || 1);
     limit = Math.min(MAX_PAGE_SIZE, Math.max(1, Number(limit) || 30));
@@ -571,6 +575,8 @@ class BookService {
     let base = scope === 'online' ? { ...ONLINE_FILTER } : { ...PUBLIC_FILTER };
     if (scope === 'online' && visibility === 'online_only') base = { ...ONLINE_FILTER, visibility: 'online_only' };
     if (scope === 'online' && visibility === 'public') base = { $and: [ONLINE_FILTER, PUBLIC_FILTER] };
+    // documents 'missing': online_only books without a PDF yet (the controller allows it for admins only).
+    if (scope === 'online' && documents === 'missing') base = { ...NO_DOCUMENT_FILTER };
 
     const filter = await this.buildSearchFilter(query, searchTerm);
     const match = [{ $match: withBase(base, filter) }];

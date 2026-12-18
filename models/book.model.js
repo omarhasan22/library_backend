@@ -134,6 +134,13 @@ const BookSchema = new mongoose.Schema({
     default: undefined
   },
 
+  // Stable id of a book created by the library seeding scripts (P5a): "lib:<P1 book id>". Lets a rerun
+  // and the later PDF upload (P5b) find the same record. Absent on books created in the app.
+  seedKey: {
+    type: String,
+    trim: true
+  },
+
   // Precomputed sortable keys for the address fields, maintained by the
   // pre-save / pre-findOneAndUpdate hooks below. Numeric values are encoded as
   // '0' + zero-padded digits and non-numeric values as '1' + raw string, so a
@@ -223,6 +230,8 @@ BookSchema.statics.backfillDocuments = async function () {
 // Single field indexes
 BookSchema.index({ visibility: 1 });
 BookSchema.index({ 'documents.key': 1 }, { sparse: true });
+// One record per seeded book; books created in the app have no seedKey (sparse).
+BookSchema.index({ seedKey: 1 }, { unique: true, sparse: true });
 BookSchema.index({ normalizedTitle: 1 });
 BookSchema.index({ category: 1 });
 BookSchema.index({ subject: 1 });

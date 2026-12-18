@@ -309,6 +309,36 @@ test('staff (admin without online access) cannot see, change or delete online_on
   await Book.deleteOne({ _id: created.body._id });
 });
 
+test('D12: only admins list the online_only records that have no PDF yet', async () => {
+  const record = await Book.create({ title: 'سجل بلا ملف بعد', category: ids.onlineCategory, visibility: 'online_only', seedKey: 'lib:bd120000001' });
+  try {
+    const url = '/online/books?documents=missing&limit=100';
+    assert.equal((await get(url, 'anon')).status, 401);
+    assert.equal((await get(url, 'user')).status, 404);
+    assert.equal((await get(url, 'reader')).status, 403);
+
+    const res = await get(url, 'admin');
+    assert.equal(res.status, 200);
+    // Only online_only books without documents: not the public book without a PDF, not books with PDFs.
+    assert.ok(titles(res).includes('سجل بلا ملف بعد'));
+    assert.ok(!titles(res).includes('كتاب عام بلا ملف'));
+    assert.ok(!titles(res).includes(SECRET_TITLE));
+    assert.ok(res.body.books.every(b => b.hasDocument === false && b.visibility === 'online_only'));
+    noKeyLeak(res);
+
+    // The normal online library and the public site still leave it out, for everyone.
+    for (const who of ['reader', 'admin']) {
+      assert.ok(!titles(await get('/online/books?limit=100', who)).includes('سجل بلا ملف بعد'), who);
+    }
+    assert.ok(!titles(await get('/books?limit=100')).includes('سجل بلا ملف بعد'));
+    assert.equal((await get(`/books/${record._id}`)).status, 404);
+    // Admins can open the record itself (to check its title before the PDF comes).
+    assert.equal((await get(`/online/books/${record._id}`, 'admin')).status, 200);
+  } finally {
+    await Book.deleteOne({ _id: record._id });
+  }
+});
+
 test('reader (not admin) cannot manage online books (403)', async () => {
   assert.equal((await send('post', '/online/books', 'reader', { title: 'x' })).status, 403);
   assert.equal((await send('delete', `/online/books/${ids.onlineOnly}`, 'reader')).status, 403);
@@ -510,6 +540,24 @@ describe('admin: managing online books', () => {
     await new Promise(r => setImmediate(r));
     for (const key of keys) assert.ok(removed.includes(key), key);
     assert.equal(await Book.exists({ _id: bookId }), null);
+  });
+
+  test('seedKey: unique, never set by the API, never returned', async () => {
+    await Book.syncIndexes();
+    const seeded = await Book.create({ title: 'كتاب مزروع', category: ids.onlineCategory, visibility: 'online_only', seedKey: 'lib:b0000000001' });
+    await assert.rejects(Book.create({ title: 'نسخة', category: ids.onlineCategory, seedKey: 'lib:b0000000001' }), /E11000/);
+    // Books without a seedKey don't collide (sparse).
+    await Book.create({ title: 'بلا مفتاح 1', category: ids.category });
+    await Book.create({ title: 'بلا مفتاح 2', category: ids.category });
+
+    const res = await send('put', `/online/books/${seeded._id}`, 'admin', { title: 'كتاب مزروع', seedKey: 'lib:other' });
+    assert.equal(res.status, 200);
+    assert.equal(res.body.seedKey, undefined);
+    await send('put', `/books/${seeded._id}`, 'admin', { seedKey: 'lib:other' });
+    assert.equal((await Book.findById(seeded._id).lean()).seedKey, 'lib:b0000000001');
+    const created = await send('post', '/online/books', 'admin', { title: 'جديد', category: ids.onlineCategory, seedKey: 'lib:x' });
+    assert.equal((await Book.findById(created.body._id).lean()).seedKey, undefined);
+    await Book.deleteMany({ title: { $in: ['كتاب مزروع', 'بلا مفتاح 1', 'بلا مفتاح 2', 'جديد'] } });
   });
 
   test('backfillDocuments moves an old single `document` into volume 1, once', async () => {
