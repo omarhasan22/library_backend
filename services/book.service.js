@@ -43,11 +43,12 @@ const VISIBILITIES = ['public', 'online_only'];
 // Books the public API may return. `$ne` (not `visibility: 'public'`) so books saved before the field
 // existed count as public even before the startup backfill has run.
 const PUBLIC_FILTER = Object.freeze({ visibility: { $ne: 'online_only' } });
-// Books in the online library: every book that has at least one document, public or online_only.
-const ONLINE_FILTER = Object.freeze({ 'documents.0.key': { $exists: true } });
-// Online-only records still waiting for their PDF (seeded records, or a book whose upload never
-// finished). Admins only (D12): they are not in the online library yet.
-const NO_DOCUMENT_FILTER = Object.freeze({ visibility: 'online_only', 'documents.0.key': { $exists: false } });
+// Books in the online library: every book that has at least one document (public or online_only),
+// plus the online_only records still waiting for their PDF (seeded titles, or an upload that never
+// finished). A public book without a document is a physical book only, never in the online library.
+const ONLINE_FILTER = Object.freeze({
+  $or: [{ 'documents.0.key': { $exists: true } }, { visibility: 'online_only' }]
+});
 
 function withBase(base, filter) {
   return filter ? { $and: [base, filter] } : { ...base };
@@ -573,19 +574,17 @@ class BookService {
     limit = 30,
     sortDirection = 'asc',
     sort = '',
-    { scope = 'public', visibility = '', documents = '' } = {}
+    { scope = 'public', visibility = '' } = {}
   ) {
     page = Math.max(1, Number(page) || 1);
     limit = Math.min(MAX_PAGE_SIZE, Math.max(1, Number(limit) || 30));
     const sortDir = sortDirection === 'desc' ? -1 : 1;
 
     // scope 'public': the physical catalogue (never online_only books).
-    // scope 'online': the online library (books with a document), optionally one visibility only.
+    // scope 'online': the online library (with or without a PDF yet), optionally one visibility only.
     let base = scope === 'online' ? { ...ONLINE_FILTER } : { ...PUBLIC_FILTER };
-    if (scope === 'online' && visibility === 'online_only') base = { ...ONLINE_FILTER, visibility: 'online_only' };
+    if (scope === 'online' && visibility === 'online_only') base = { visibility: 'online_only' };
     if (scope === 'online' && visibility === 'public') base = { $and: [ONLINE_FILTER, PUBLIC_FILTER] };
-    // documents 'missing': online_only books without a PDF yet (the controller allows it for admins only).
-    if (scope === 'online' && documents === 'missing') base = { ...NO_DOCUMENT_FILTER };
 
     const filter = await this.buildSearchFilter(query, searchTerm);
     const match = [{ $match: withBase(base, filter) }];

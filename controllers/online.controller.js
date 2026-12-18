@@ -10,7 +10,7 @@ const mongoose = require('mongoose');
 const Book = require('../models/book.model');
 const { BookService } = require('../services/book.service');
 const storage = require('../services/storage.service');
-const { hasOnlineAccess, isAdminRole } = require('../middlewares/authenticate');
+const { hasOnlineAccess } = require('../middlewares/authenticate');
 
 const NOT_FOUND = { error: 'Not found' };
 const STORAGE_OFF = { error: 'Document storage is not configured' };
@@ -79,9 +79,9 @@ class OnlineController {
     }
   }
 
-  // GET /online/books: every book with a document (public and online_only). Same parameters as
-  // GET /books, plus visibility=public|online_only, and for admins documents=missing: the online_only
-  // records that have no PDF yet (D12), so their titles can be checked before the PDFs arrive.
+  // GET /online/books: the online library: every book with a document (public and online_only) and the
+  // online_only records still waiting for their PDF. Same parameters as GET /books, plus
+  // visibility=public|online_only.
   async listBooks(req, res) {
     try {
       const page = parseInt(req.query.page, 10) || 1;
@@ -89,12 +89,10 @@ class OnlineController {
       const sortDirection = req.query.sortDirection === 'desc' ? 'desc' : 'asc';
       const sort = req.query.sort === 'recent' ? 'recent' : '';
       const visibility = ['public', 'online_only'].includes(req.query.visibility) ? req.query.visibility : '';
-      const documents = req.query.documents === 'missing' ? 'missing' : '';
-      if (documents && !isAdminRole(req.user)) return res.status(403).json({ error: 'Admin access required' });
 
       const result = await BookService.getAllBooks(
         String(req.query.query || ''), String(req.query.searchTerm || ''), page, limit, sortDirection, sort,
-        { scope: 'online', visibility, documents }
+        { scope: 'online', visibility }
       );
       return res.status(200).json(result);
     } catch (err) {

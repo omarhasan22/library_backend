@@ -316,31 +316,44 @@ test('staff (admin without online access) cannot see, change or delete online_on
   await Book.deleteOne({ _id: created.body._id });
 });
 
-test('D12: only admins list the online_only records that have no PDF yet', async () => {
-  const record = await Book.create({ title: 'سجل بلا ملف بعد', category: ids.onlineCategory, visibility: 'online_only', seedKey: 'lib:bd120000001' });
+test('the online library lists online_only records that have no PDF yet, with the books that have one', async () => {
+  const record = await Book.create({
+    title: 'سجل بلا ملف بعد', category: ids.onlineCategory, subject: ids.onlineSubject,
+    visibility: 'online_only', seedKey: 'lib:bd120000001'
+  });
   try {
-    const url = '/online/books?documents=missing&limit=100';
-    assert.equal((await get(url, 'anon')).status, 401);
-    assert.equal((await get(url, 'user')).status, 404);
-    assert.equal((await get(url, 'reader')).status, 403);
+    assert.equal((await get('/online/books?limit=100', 'anon')).status, 401);
+    assert.equal((await get('/online/books?limit=100', 'user')).status, 404);
 
-    const res = await get(url, 'admin');
-    assert.equal(res.status, 200);
-    // Only online_only books without documents: not the public book without a PDF, not books with PDFs.
-    assert.ok(titles(res).includes('سجل بلا ملف بعد'));
-    assert.ok(!titles(res).includes('كتاب عام بلا ملف'));
-    assert.ok(!titles(res).includes(SECRET_TITLE));
-    assert.ok(res.body.books.every(b => b.hasDocument === false && b.visibility === 'online_only'));
-    noKeyLeak(res);
-
-    // The normal online library and the public site still leave it out, for everyone.
     for (const who of ['reader', 'admin']) {
-      assert.ok(!titles(await get('/online/books?limit=100', who)).includes('سجل بلا ملف بعد'), who);
+      // "All": books with a PDF and online_only records without one, never a physical book without one.
+      const all = await get('/online/books?limit=100', who);
+      assert.equal(all.status, 200);
+      assert.ok(titles(all).includes('سجل بلا ملف بعد'), who);
+      assert.ok(titles(all).includes(SECRET_TITLE), who);
+      assert.ok(titles(all).includes('كتاب عام مع ملف'), who);
+      assert.ok(!titles(all).includes('كتاب عام بلا ملف'), who);
+      assert.ok(!titles(all).includes('كتاب قديم'), who);
+      assert.equal(all.body.books.find(b => b.title === 'سجل بلا ملف بعد').hasDocument, false);
+      noKeyLeak(all);
+
+      const onlineOnly = titles(await get('/online/books?visibility=online_only&limit=100', who));
+      assert.ok(onlineOnly.includes('سجل بلا ملف بعد') && onlineOnly.includes(SECRET_TITLE), who);
+      assert.ok(!titles(await get('/online/books?visibility=public&limit=100', who)).includes('سجل بلا ملف بعد'), who);
+
+      assert.equal((await get(`/online/books/${record._id}`, who)).status, 200, who);
     }
+
+    // The section counts of the online library include it too.
+    const cats = await get('/categories?scope=online', 'reader');
+    const fiqh = cats.body.find(c => c._id === ids.onlineCategory);
+    assert.equal(fiqh.booksCount, 2);
+    assert.equal(fiqh.subjectBookCounts[ids.onlineSubject], 2);
+
+    // The public site still leaves it out, and it has nothing to read yet.
     assert.ok(!titles(await get('/books?limit=100')).includes('سجل بلا ملف بعد'));
     assert.equal((await get(`/books/${record._id}`)).status, 404);
-    // Admins can open the record itself (to check its title before the PDF comes).
-    assert.equal((await get(`/online/books/${record._id}`, 'admin')).status, 200);
+    assert.equal((await get(`/books/${record._id}/document`, 'reader')).status, 404);
   } finally {
     await Book.deleteOne({ _id: record._id });
   }
