@@ -245,6 +245,13 @@ for (const who of ['reader', 'admin', 'super']) {
       const byCategory = (id) => encodeURIComponent(JSON.stringify([{ field: 'categoryId', value: id }]));
       assert.equal((await get(`/online/books?query=advanced&searchTerm=${byCategory(ids.category)}`, who)).body.filteredCount, 1);
       assert.equal((await get(`/online/books?query=advanced&searchTerm=${byCategory(ids.onlineCategory)}`, who)).body.filteredCount, 1);
+      // Several comma-separated ids match any of them (a subcategory with its own subcategories).
+      const both = `${ids.category}, ${ids.onlineCategory}`;
+      assert.equal((await get(`/online/books?query=advanced&searchTerm=${byCategory(both)}`, who)).body.filteredCount, 2);
+      // One malformed id, or too many ids, matches nothing.
+      assert.equal((await get(`/online/books?query=advanced&searchTerm=${byCategory(`${ids.category},nope`)}`, who)).body.filteredCount, 0);
+      const tooMany = Array.from({ length: 201 }, () => ids.category).map((id, i) => (i ? new mongoose.Types.ObjectId().toString() : id)).join(',');
+      assert.equal((await get(`/online/books?query=advanced&searchTerm=${byCategory(tooMany)}`, who)).body.filteredCount, 0);
 
       assert.equal(secret.documentCount, 2);
       assert.deepEqual(secret.documents.map(d => d.label), ['الجزء الأول', '']);

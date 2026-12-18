@@ -13,6 +13,9 @@ const { normalizeArabicText, escapeRegex, digitVariants, toLatinDigits } = requi
 
 const MAX_PAGE_SIZE = 500;
 const BULK_UPDATE_MAX_RANGE = 5000;
+// An id filter (categoryId/subjectId/authorId) may list several ids, e.g. a subcategory and its own
+// subcategories in the online library; a cap keeps the $in small.
+const MAX_IDS_PER_FILTER = 200;
 
 // pageCount is optional but must be >= 1 (schema). Empty/invalid input means "not set" (null);
 // it used to become 0, which failed validation and made the whole save fail.
@@ -92,7 +95,8 @@ const NUMERIC_FIELDS = ['numberOfVolumes', 'numberOfFolders', 'editionNumber', '
 //   ref     - the text lives in another collection; matching ids are found there first so the book
 //             query is an indexed `$in` instead of a $lookup over every book
 //   numeric - exact number match, regex fallback for non-numeric input
-//   id      - exact match on a reference id (category/subject chosen from a list, not typed text)
+//   id      - exact match on a reference id (category/subject chosen from a list, not typed text);
+//             several comma-separated ids match any of them
 //   exact   - exact match on a location value, in either digit system ("11" or "١١")
 // Fields with anyField: false are only used when asked for by name, never by the "all fields" search.
 const SEARCH_FIELDS = {
@@ -501,9 +505,14 @@ class BookService {
 
     const fieldCondition = async (cfg, raw, normalized) => {
       if (cfg.type === 'id') {
+        // One id, or several separated by commas (any of them: a subcategory and its own subcategories).
         // $match in an aggregation does not cast strings to ObjectId, so cast here.
-        const id = raw.trim();
-        return /^[a-f\d]{24}$/i.test(id) ? { [cfg.path]: new mongoose.Types.ObjectId(id) } : { _id: null };
+        const ids = [...new Set(raw.split(',').map(s => s.trim()).filter(Boolean))];
+        if (!ids.length || ids.length > MAX_IDS_PER_FILTER || !ids.every(id => /^[a-f\d]{24}$/i.test(id))) {
+          return { _id: null };
+        }
+        const objectIds = ids.map(id => new mongoose.Types.ObjectId(id));
+        return { [cfg.path]: objectIds.length === 1 ? objectIds[0] : { $in: objectIds } };
       }
       if (cfg.type === 'exact') {
         return { [cfg.path]: { $in: digitVariants(raw) } };
